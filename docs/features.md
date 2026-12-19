@@ -1,6 +1,6 @@
 # SnowAir Mac 功能对照
 
-对照基线为 [CM-idea/SnowAir 的 e90bfe7 提交](https://github.com/CM-idea/SnowAir/tree/e90bfe7)，主要参考 `Native/Src/Win`、`Native/Src/Tool`、`Native/Src/Export` 和简体中文界面资源。界面对照采用原仓库的[亮色](https://github.com/CM-idea/SnowAir/blob/e90bfe7/images/Bright.png)、[深色](https://github.com/CM-idea/SnowAir/blob/e90bfe7/images/dark.png)、[图片编辑](https://github.com/CM-idea/SnowAir/blob/e90bfe7/images/image-editor-v0.1.33.png)与[快捷翻译](https://github.com/CM-idea/SnowAir/blob/e90bfe7/images/quick-translate.png)截图。上游公开了 Lite 主程序，未包含定制 Ling 实现及专业版完整源码。下表列出 macOS 0.2.0 的实现与差异。
+对照基线为 [CM-idea/SnowAir 的 e90bfe7 提交](https://github.com/CM-idea/SnowAir/tree/e90bfe7)，主要参考 `Native/Src/Win`、`Native/Src/Tool`、`Native/Src/Export` 和简体中文界面资源。界面对照采用原仓库的[亮色](https://github.com/CM-idea/SnowAir/blob/e90bfe7/images/Bright.png)、[深色](https://github.com/CM-idea/SnowAir/blob/e90bfe7/images/dark.png)、[图片编辑](https://github.com/CM-idea/SnowAir/blob/e90bfe7/images/image-editor-v0.1.33.png)与[快捷翻译](https://github.com/CM-idea/SnowAir/blob/e90bfe7/images/quick-translate.png)截图。上游公开了 Lite 主程序，未包含定制 Ling 实现及专业版完整源码。下表列出 SnowAir Mac v0.0.1 的实现与差异。
 
 | 原版模块 | Mac 上的入口和能力 | 差异及限制 |
 | --- | --- | --- |

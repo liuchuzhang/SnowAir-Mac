@@ -85,20 +85,20 @@ open dist/SnowAir.app
 
 ## 发布版本
 
-平时把面向用户的改动写入 [CHANGELOG.md](CHANGELOG.md) 的 `## [Unreleased]`。发布前将本次改动放到对应的版本标题下，例如 `## [0.2.0]`，保留空的 `## [Unreleased]` 供下次使用。提交并推送后，给要发布的提交打标签。
+平时把面向用户的改动写入 [CHANGELOG.md](CHANGELOG.md) 的 `## [Unreleased]`。发布前将本次改动放到对应的版本标题下，例如 `## [0.0.1]`，保留空的 `## [Unreleased]` 供下次使用。提交并推送后，给要发布的提交打标签。
 
 ```sh
-git tag -a v0.2.0 -m "SnowAir 0.2.0"
-git push origin v0.2.0
+git tag -a v0.0.1 -m "SnowAir Mac v0.0.1"
+git push origin v0.0.1
 ```
 
 也可直接在 GitHub 上发布 Release。标签支持 `v1.2.3`、`1.2.3`、`release-1.2.3` 及带预发布后缀的版本（如 `v1.2.3-rc.1`）。普通分支推送不会触发发布。
 
 [发布工作流](.github/workflows/release.yml) 会运行测试、写入版本号、构建通用应用，并解压校验双架构及临时签名。通过后，`SnowAir-Mac.zip` 和 `SnowAir-Mac.zip.sha256` 会保存在 Actions 构建产物中，并上传到相应的 Release。没有对应 Release 时自动创建，带预发布后缀的标签会标记为预发布。重跑会替换同名附件。
 
-Release 正文包含系统要求、下载及校验链接、本版改动、安装步骤和默认快捷键。工作流优先读取 `main` 上对应版本的更新日志，其次读取标签中的同版本条目、该标签的 `Unreleased`，最后用提交摘要补足。
+Release 标题使用 `SnowAir Mac v0.0.1` 这样的格式，预发布版保留 `-rc.1` 等后缀。正文包含系统要求、下载及校验链接、本版改动、安装步骤和默认快捷键。工作流优先读取 `main` 上对应版本的更新日志，其次读取标签中的同版本条目、该标签的 `Unreleased`，最后用提交摘要补足。
 
-修正旧版说明时，只需修改对应版本的条目并推送到 `main`。[说明同步工作流](.github/workflows/release-notes.yml) 只更新已有公开 Release 的正文，跳过草稿和无匹配版本的条目，不创建版本或重新打包。在 GitHub 页面补充手写说明时，请写在 `<!-- snowair-release:start -->` 和 `<!-- snowair-release:end -->` 标记范围之外，便于重跑时保留。
+修正旧版说明时，只需修改对应版本的条目并推送到 `main`。[说明同步工作流](.github/workflows/release-notes.yml) 更新已发布版本的正文，并将旧工作流生成的默认标题改为新格式。同步时保留手写标题，跳过草稿和无匹配版本的条目，不创建版本或重新打包。在 GitHub 页面补充手写说明时，请写在 `<!-- snowair-release:start -->` 和 `<!-- snowair-release:end -->` 标记范围之外，便于重跑时保留。
 
 下载两个文件到同一目录，运行 `shasum -a 256 -c SnowAir-Mac.zip.sha256` 即可验证压缩包。
 

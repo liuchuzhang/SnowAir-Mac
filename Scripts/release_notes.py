@@ -12,6 +12,13 @@ END = "<!-- snowair-release:end -->"
 TAG = re.compile(r"(?:release-|v)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)")
 
 
+def release_title(tag):
+    match = TAG.fullmatch(tag)
+    if not match:
+        raise ValueError(f"无效的版本标签 {tag}")
+    return f"SnowAir Mac v{match[1]}"
+
+
 def sections(markdown):
     result = {}
     for block in re.split(r"^##[ \t]+", markdown, flags=re.M)[1:]:
@@ -54,8 +61,6 @@ def render(repo, tag, changes, old=""):
     base = f"https://github.com/{repo}"
     download = f"{base}/releases/download/{tag}/SnowAir-Mac.zip"
     block = f"""{START}
-## SnowAir 轻雪 · macOS {version}
-
 **{kind}** · macOS 15.0 及以上 · Apple 芯片和 Intel 通用版 · 简体中文
 
 [下载 SnowAir-Mac.zip]({download}) · [SHA-256 校验文件]({download}.sha256) · [使用说明]({base}/blob/{tag}/README.md)
@@ -96,10 +101,16 @@ def sync(repo):
                 continue
             old = release["body"] or ""
             body = render(repo, tag, notes[match[1]], old)
+            updates = {}
             if body != old:
+                updates["body"] = body
+            # Migrate only the former workflow's default title, preserving manual titles.
+            if release.get("name") == f"SnowAir {tag}":
+                updates["name"] = release_title(tag)
+            if updates:
                 subprocess.run(["gh", "api", "--silent", "--method", "PATCH",
                                 f"{endpoint}/{release['id']}", "--input", "-"],
-                               input=json.dumps({"body": body}), text=True, check=True)
+                               input=json.dumps(updates), text=True, check=True)
                 print(f"已更新 {tag}")
 
 
@@ -108,6 +119,8 @@ if __name__ == "__main__":
     arg = sys.argv[1]
     if arg == "--sync":
         sync(repo)
+    elif arg == "--title":
+        print(release_title(sys.argv[2]))
     else:
         version = TAG.fullmatch(arg)[1]
         old = (json.loads(Path(sys.argv[2]).read_text()).get("body") or "") if len(sys.argv) > 2 else ""

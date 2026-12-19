@@ -39,7 +39,9 @@ jobs:
           persist-credentials: false
 
       - name: Run tests
-        run: ./build.sh test
+        run: |
+          python3 -B -m unittest discover -s Tests -p 'test_release_notes.py'
+          ./build.sh test
 
       - name: Build and verify universal app
         shell: bash
@@ -89,16 +91,17 @@ jobs:
         run: |
           sha256sum --check SnowAir-Mac.zip.sha256
           tag="$GITHUB_REF_NAME"
+          title="$(python3 Scripts/release_notes.py --title "$tag")"
           assets=(SnowAir-Mac.zip SnowAir-Mac.zip.sha256)
           notes="$RUNNER_TEMP/release.md"
           current="$RUNNER_TEMP/current.json"
           if gh release view "$tag" --json body > "$current"; then
             python3 Scripts/release_notes.py "$tag" "$current" > "$notes"
             gh release upload "$tag" "${assets[@]}" --clobber
-            gh release edit "$tag" --notes-file "$notes"
+            gh release edit "$tag" --title "$title" --notes-file "$notes"
           else
             python3 Scripts/release_notes.py "$tag" > "$notes"
-            flags=(--verify-tag --notes-file "$notes" --title "SnowAir $tag")
+            flags=(--verify-tag --notes-file "$notes" --title "$title")
             if [[ "${tag#release-}" == *-* ]]; then
               flags+=(--prerelease)
             fi

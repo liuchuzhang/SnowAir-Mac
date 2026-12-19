@@ -12,7 +12,7 @@ struct Hub: View {
     private static let version =
         Bundle.main.object(forInfoDictionaryKey: "SnowAirDisplayVersion") as? String
         ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        ?? "0.2.0"
+        ?? "0.0.1"
 
     var body: some View {
         HStack(spacing: 0) {
