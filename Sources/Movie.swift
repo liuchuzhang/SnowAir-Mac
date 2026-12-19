@@ -1,5 +1,5 @@
 import AVFoundation
-import AppKit
+import SwiftUI
 import UniformTypeIdentifiers
 
 enum Movie {
@@ -82,6 +82,12 @@ enum Movie {
     }
 }
 
+struct RecordingOptions {
+    var animated: Bool
+    var audio = prefs.bool(forKey: "audio")
+    var mic = prefs.bool(forKey: "mic")
+}
+
 @MainActor final class MovieSession {
     enum State { case starting, capturing, pausing, paused, ending, exporting, done }
     private var state = State.starting
@@ -97,16 +103,18 @@ enum Movie {
     private var chunks = [URL]()
     private var recorder: Recorder?
     private var discard = false
+    private(set) var copyResult = false
     private var callback: ((Result<URL, Error>) -> Void)?
-    init(_ display: Display, rect: CGRect, animated: Bool) {
+    init(_ display: Display, rect: CGRect, options: RecordingOptions) {
+        let animated = options.animated
         self.display = display
         self.rect = rect
         format =
             animated
             ? (["gif", "png", "webp"].contains(Preferences.value("animationType"))
                 ? Preferences.value("animationType") : "gif") : "mp4"
-        mic = !animated && prefs.bool(forKey: "mic")
-        audio = !animated && SnowAir.shared.audio
+        mic = !animated && options.mic
+        audio = !animated && options.audio
     }
     func start(_ done: @escaping (Result<URL, Error>) -> Void) {
         callback = done
@@ -123,7 +131,7 @@ enum Movie {
                     finish(.failure(CancellationError()))
                     return
                 }
-                controls.begin(display.screen)
+                controls.begin(display.screen, rect: rect)
                 await nextPart()
             } catch { finish(.failure(error)) }
         }
@@ -134,7 +142,9 @@ enum Movie {
         recorder = part
         do {
             let url = directory.appendingPathComponent("part-\(chunks.count).mp4")
-            try await part.start(display, rect: rect, url: url, audio: audio, mic: mic, exclude: controls.panelID) {
+            try await part.start(
+                display, rect: rect, url: url, audio: audio, mic: mic, excluding: controls.excludedWindowIDs
+            ) {
                 [weak self] result in
                 self?.partEnded(result)
             }
@@ -156,9 +166,10 @@ enum Movie {
         default: NSSound.beep()
         }
     }
-    func stop(discard: Bool = false) {
+    func stop(discard: Bool = false, copy: Bool = false) {
         guard state != .exporting && state != .ending && state != .done else { return }
         self.discard = discard
+        copyResult = copy
         let paused = state == .paused
         state = .ending
         if paused { export() } else { recorder?.stop() }
@@ -239,17 +250,134 @@ extension SnowAir {
     }
 }
 
-@MainActor final class RecordingControls: NSObject {
+// ScreenCaptureKit selects in display-local points from the top left. AppKit windows
+// use global points from the bottom left, including on displays with negative origins.
+final class RecordingOutline: NSView {
+    static func frame(for rect: CGRect, on screen: CGRect) -> CGRect {
+        let area = CGRect(
+            x: screen.minX + rect.minX, y: screen.maxY - rect.maxY,
+            width: rect.width, height: rect.height)
+        // Place the stroke outside the capture, moving it inside only at a screen edge.
+        return area.insetBy(dx: -3, dy: -3).intersection(screen)
+    }
+
+    static func panel(frame: CGRect) -> NSPanel {
+        let window = NSPanel(
+            contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
+        window.ignoresMouseEvents = true
+        window.hasShadow = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.level = .screenSaver
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        window.contentView = RecordingOutline(frame: CGRect(origin: .zero, size: frame.size))
+        window.setFrame(frame, display: false)
+        return window
+    }
+
+    var paused = false { didSet { needsDisplay = true } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let line = NSBezierPath(rect: bounds.insetBy(dx: 1.5, dy: 1.5))
+        NSColor.black.withAlphaComponent(0.55).setStroke()
+        line.lineWidth = 3
+        line.stroke()
+        (paused ? NSColor.systemOrange : NSColor(srgbRed: 0.204, green: 0.78, blue: 0.35, alpha: 1)).setStroke()
+        if paused { line.setLineDash([8, 4], count: 2, phase: 0) }
+        line.lineWidth = 2
+        line.stroke()
+    }
+}
+
+struct RecordingBar: View {
+    @ObservedObject var controls: RecordingControls
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "circle.grid.2x2.fill").foregroundStyle(.tertiary).padding(.horizontal, 5)
+            Button {
+                controls.draw(nil)
+            } label: {
+                EditorIcon("鼠标穿透", .move, selected: controls.brush == nil)
+            }
+            Divider().frame(height: 20)
+            Button {
+                SnowAir.shared.capture.togglePause()
+            } label: {
+                EditorIcon(controls.isPaused ? "继续录制" : "暂停录制", controls.isPaused ? .play : .pause, selected: true)
+            }
+            Text(controls.elapsed).monospacedDigit().fontWeight(.medium)
+                .foregroundStyle(controls.isPaused ? Color.orange : .primary).frame(minWidth: 52)
+            Divider().frame(height: 20)
+            ForEach([Brush.rect, .arrow, .pen, .marker, .text, .number, .cover, .eraser], id: \.self) { brush in
+                Button {
+                    controls.draw(brush)
+                } label: {
+                    EditorIcon(brush.rawValue, brush.glyph, selected: controls.brush == brush)
+                }
+            }
+            Button {
+                controls.undo()
+            } label: {
+                EditorIcon("撤销标注", .undo)
+            }
+            Divider().frame(height: 20)
+            Button {
+                controls.hidePanel()
+            } label: {
+                EditorIcon("隐藏工具栏，改用菜单栏控制", symbol: "eye.slash")
+            }
+            Button {
+                SnowAir.shared.capture.stopRecording()
+            } label: {
+                EditorIcon("停止并保存", .save)
+            }
+            Button {
+                SnowAir.shared.cancelMovie()
+            } label: {
+                EditorIcon("放弃录制", .cancel)
+            }
+            Button {
+                SnowAir.shared.capture.stopRecording(copy: true)
+            } label: {
+                EditorIcon("停止并复制文件", .confirm)
+            }
+        }.buttonStyle(.plain).padding(6).fixedSize()
+            .background(Color(nsColor: .windowBackgroundColor), in: .rect(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(.primary.opacity(0.14)))
+    }
+}
+
+@MainActor final class RecordingControls: NSObject, ObservableObject {
+    private var outline: NSPanel?
     private var panel: NSPanel?
     private var spotlight: NSWindow?
     private var timer: Timer?
     private var tick: Timer?
     private var seconds = 0
-    private let label = NSTextField(labelWithString: "00:00")
-    private lazy var pauseButton = NSButton(title: "暂停", target: self, action: #selector(pause))
-    var panelID: CGWindowID? { panel.map { CGWindowID($0.windowNumber) } }
-    func begin(_ screen: NSScreen) {
-        if prefs.bool(forKey: "recordPanel") && Preferences.value("ignoreApps").isEmpty {
+    @Published private(set) var elapsed = "00:00"
+    @Published private(set) var isPaused = false
+    @Published private(set) var brush: Brush?
+    private var ink: NSWindow?
+    private var drawing: Drawing?
+    private var area = CGRect.zero
+    var excludedWindowIDs: Set<CGWindowID> {
+        Set(
+            [outline, panel].compactMap { window in
+                guard let window, window.isVisible else { return nil }
+                return CGWindowID(window.windowNumber)
+            })
+    }
+    func begin(_ screen: NSScreen, rect: CGRect) {
+        area = CGRect(
+            x: screen.frame.minX + rect.minX, y: screen.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
+        let frame = RecordingOutline.frame(for: rect, on: screen.frame)
+        let border = RecordingOutline.panel(frame: frame)
+        border.orderFrontRegardless()
+        outline = border
+        if prefs.bool(forKey: "recordPanel") {
             let p = NSPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 380, height: 48), styleMask: [.nonactivatingPanel, .borderless],
                 backing: .buffered, defer: false)
@@ -259,18 +387,22 @@ extension SnowAir {
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             p.isMovableByWindowBackground = true
             p.hidesOnDeactivate = false
-            label.font = .monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
-            label.textColor = .systemRed
-            let ink = NSButton(title: "标注", target: self, action: #selector(draw))
-            let stop = NSButton(title: "保存", target: self, action: #selector(end))
-            let cancel = NSButton(title: "放弃", target: SnowAir.shared, action: #selector(SnowAir.cancelMovie))
-            let hide = NSButton(title: "隐藏", target: self, action: #selector(hidePanel))
-            let stack = NSStackView(views: [label, pauseButton, ink, stop, cancel, hide])
-            stack.edgeInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
-            p.contentView = stack
-            p.setContentSize(stack.fittingSize)
-            p.setFrameTopLeftPoint(
-                CGPoint(x: screen.visibleFrame.midX - p.frame.width / 2, y: screen.visibleFrame.maxY - 18))
+            let bar = NSHostingView(rootView: RecordingBar(controls: self))
+            p.backgroundColor = .clear
+            p.isOpaque = false
+            p.contentView = bar
+            p.setContentSize(bar.fittingSize)
+            let visible = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+            let x = max(visible.minX, min(frame.midX - p.frame.width / 2, visible.maxX - p.frame.width))
+            let y: CGFloat
+            if frame.minY - 8 - p.frame.height >= visible.minY {
+                y = frame.minY - 8
+            } else if frame.maxY + 8 + p.frame.height <= visible.maxY {
+                y = frame.maxY + 8 + p.frame.height
+            } else {
+                y = visible.maxY
+            }
+            p.setFrameTopLeftPoint(CGPoint(x: x, y: y))
             p.orderFrontRegardless()
             panel = p
         }
@@ -294,13 +426,14 @@ extension SnowAir {
         }
     }
     func resume() {
-        pauseButton.title = "暂停"
+        (outline?.contentView as? RecordingOutline)?.paused = false
+        isPaused = false
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.seconds += 1
-                self.label.stringValue = String(format: "%02d:%02d", self.seconds / 60, self.seconds % 60)
+                self.elapsed = String(format: "%02d:%02d", self.seconds / 60, self.seconds % 60)
             }
         }
         if let spotlight {
@@ -314,20 +447,57 @@ extension SnowAir {
         }
     }
     func paused() {
-        pauseButton.title = "继续"
+        (outline?.contentView as? RecordingOutline)?.paused = true
+        isPaused = true
         timer?.invalidate()
         tick?.invalidate()
         spotlight?.orderOut(nil)
     }
     func close() {
+        ink?.close()
+        ink = nil
+        drawing = nil
+        brush = nil
+        outline?.close()
+        outline = nil
         paused()
         panel?.close()
         spotlight?.close()
         panel = nil
         spotlight = nil
     }
-    @objc private func draw() { InkController.shared.toggle() }
-    @objc private func hidePanel() { panel?.orderOut(nil) }
-    @objc private func pause() { SnowAir.shared.capture.togglePause() }
-    @objc private func end() { SnowAir.shared.capture.stopRecording() }
+    func draw(_ next: Brush?) {
+        guard let next, brush != next else {
+            ink?.ignoresMouseEvents = true
+            brush = nil
+            return
+        }
+        if ink == nil {
+            guard let canvas = Images.canvas(width: Int(area.width), height: Int(area.height)),
+                let image = canvas.makeImage()
+            else { return }
+            let model = Drawing(image)
+            model.live = true
+            let overlay = Overlay(contentRect: area, styleMask: .borderless, backing: .buffered, defer: false)
+            overlay.backgroundColor = NSColor.black.withAlphaComponent(0.005)
+            overlay.isOpaque = false
+            overlay.hasShadow = false
+            overlay.level = .floating
+            overlay.isReleasedWhenClosed = false
+            overlay.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            overlay.contentView = NSHostingView(rootView: Surface(model: model))
+            overlay.setFrame(area, display: true)
+            overlay.orderFrontRegardless()
+            ink = overlay
+            drawing = model
+        }
+        ink?.ignoresMouseEvents = false
+        drawing?.brush = next
+        brush = next
+    }
+    func undo() { drawing?.undo() }
+    func hidePanel() {
+        draw(nil)
+        panel?.orderOut(nil)
+    }
 }

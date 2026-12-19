@@ -24,6 +24,23 @@ enum PictureType: String, CaseIterable, Codable {
 }
 
 enum Documents {
+    static func insetPages(_ images: [CGImage], margin: Int, color: NSColor) throws -> [CGImage] {
+        guard margin > 0 else { return images }
+        var remaining = 64_000_000
+        return try images.map { image in
+            let width = image.width + margin * 2
+            let height = image.height + margin * 2
+            remaining -= width * height
+            guard remaining >= 0, let ctx = Images.canvas(width: width, height: height) else {
+                throw Failure("添加边框后的页面过大。")
+            }
+            ctx.setFillColor(color.cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.draw(image, in: CGRect(x: margin, y: margin, width: image.width, height: image.height))
+            guard let page = ctx.makeImage() else { throw Failure("页面合成失败。") }
+            return page
+        }
+    }
     static func pdf(_ pages: [CGImage], to url: URL) throws {
         guard !pages.isEmpty, let pdf = CGContext(url as CFURL, mediaBox: nil, nil) else { throw Failure("无法写入 PDF。") }
         for image in pages {
@@ -255,6 +272,21 @@ struct Montage {
     } catch { showError("导出失败", error.localizedDescription) }
 }
 
+private struct StudioGrid: View {
+    @Environment(\.colorScheme) var scheme
+    var body: some View {
+        Canvas { ctx, size in
+            for y in stride(from: CGFloat(12), to: size.height, by: 26) {
+                for x in stride(from: CGFloat(12), to: size.width, by: 26) {
+                    ctx.fill(
+                        Path(ellipseIn: CGRect(x: x, y: y, width: 1.6, height: 1.6)),
+                        with: .color(.primary.opacity(0.13)))
+                }
+            }
+        }.background(scheme == .dark ? Color(white: 0.095) : Color(white: 0.95))
+    }
+}
+
 struct Studio: View {
     @State var images: [CGImage]
     @State private var layout = Montage()
@@ -264,6 +296,27 @@ struct Studio: View {
     @State private var format = "png"
     @State private var origin: CGRect?
     @State private var locked = false
+    @State private var layers = true
+    @State private var pageMargin: CGFloat = 0
+    @State private var pageColor = Color.white
+    @State private var ratioLocked = false
+    @State private var zoom: CGFloat = 1
+    @State private var edits = [Montage]()
+    @State private var redo = [Montage]()
+    private func rememberLayout() {
+        edits.append(layout)
+        if edits.count > 32 { edits.removeFirst() }
+        redo.removeAll()
+    }
+    private func undoLayout(_ forward: Bool) {
+        if forward, let next = redo.popLast() {
+            edits.append(layout)
+            layout = next
+        } else if !forward, let previous = edits.popLast() {
+            redo.append(layout)
+            layout = previous
+        }
+    }
     private var index: Int { min(selection, max(0, images.count - 1)) }
 
     var body: some View {
@@ -271,12 +324,24 @@ struct Studio: View {
             HStack {
                 Button("添加图片或文档…") { perform { try add(Documents.choose()) } }
                 Button("从剪贴板添加") {
-                    if case .image(let image) = Clip.read(.general) {
+                    if let image = Clip.read(.general)?.picture {
                         perform { try add([image]) }
                     } else {
                         showError("没有图片", "请先复制一张图片。")
                     }
                 }
+                Button {
+                    layers.toggle()
+                } label: {
+                    EditorIcon("显示或隐藏缩略图", symbol: "square.3.layers.3d", side: 28, selected: layers)
+                }.buttonStyle(.plain)
+                Button {
+                    zoom = 1
+                } label: {
+                    EditorIcon("适应窗口", symbol: "viewfinder", side: 28)
+                }.buttonStyle(.plain)
+                Slider(value: $zoom, in: 0.25...2).frame(width: 100)
+                Text("\(Int(zoom*100))%").monospacedDigit().frame(width: 46)
                 Spacer()
                 Picker("", selection: $pageMode) {
                     Text("创作拼图").tag(false)
@@ -292,50 +357,135 @@ struct Studio: View {
                             ? images[index].size : CGSize(width: layout.width, height: layout.height)
                         let rect = Montage.fit(
                             size, in: CGRect(origin: .zero, size: geo.size).insetBy(dx: 22, dy: 22), fill: false)
-                        if images.isEmpty {
-                            ContentUnavailableView(
-                                "拖入图片或 PDF", systemImage: "photo.on.rectangle.angled",
-                                description: Text("拼接图片，或将多页文档导出为 PDF 和 PPTX"))
-                        } else if pageMode {
-                            Image(decorative: images[index], scale: 1).resizable().scaledToFit().padding(22).frame(
-                                width: geo.size.width, height: geo.size.height)
-                        } else {
-                            ZStack(alignment: .topLeading) {
-                                layout.background
-                                ForEach(images.indices, id: \.self) { i in
-                                    tile(i, in: rect.size)
+                        ScrollView([.horizontal, .vertical]) {
+                            ZStack {
+                                if images.isEmpty {
+                                    ContentUnavailableView(
+                                        "拖入图片或 PDF", systemImage: "photo.on.rectangle.angled",
+                                        description: Text("拼接图片，或将多页文档导出为 PDF 和 PPTX"))
+                                } else if pageMode {
+                                    Image(decorative: images[index], scale: 1).resizable().scaledToFit()
+                                        .padding(pageMargin * rect.width / max(1, size.width)).background(pageColor)
+                                        .frame(width: rect.width * zoom, height: rect.height * zoom).shadow(radius: 4)
+                                } else {
+                                    ZStack(alignment: .topLeading) {
+                                        layout.background
+                                        ForEach(images.indices, id: \.self) { i in
+                                            tile(i, in: CGSize(width: rect.width * zoom, height: rect.height * zoom))
+                                        }
+                                    }.frame(width: rect.width * zoom, height: rect.height * zoom).clipped().shadow(
+                                        radius: 5)
                                 }
-                            }.frame(width: rect.width, height: rect.height).clipped().shadow(radius: 5).position(
-                                x: rect.midX, y: rect.midY)
-                        }
-                    }.background(Color.muted)
-                    Divider()
-                    ScrollView(.horizontal) {
-                        HStack {
-                            ForEach(images.indices, id: \.self) { i in
-                                Button {
-                                    selection = i
-                                } label: {
-                                    Image(decorative: images[i], scale: 1).resizable().scaledToFit().frame(
-                                        width: 76, height: 56
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 5).stroke(
-                                            index == i ? Color.pine : .clear, lineWidth: 2))
-                                }.buttonStyle(.plain)
-                            }
-                        }.padding(10)
-                    }.frame(height: 80)
+                            }.frame(minWidth: geo.size.width, minHeight: geo.size.height)
+                        }.defaultScrollAnchor(.center)
+                    }.background(StudioGrid())
+                        .overlay(alignment: .bottom) { quickTools.padding(.bottom, 12) }
+                        .clipShape(.rect(cornerRadius: 15)).padding([.horizontal, .bottom], 12)
+                    if layers && !images.isEmpty {
+                        Divider()
+                        ScrollView(.horizontal) {
+                            HStack {
+                                ForEach(images.indices, id: \.self) { i in
+                                    Button {
+                                        selection = i
+                                    } label: {
+                                        Image(decorative: images[i], scale: 1).resizable().scaledToFit().frame(
+                                            width: 76, height: 56
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 5).stroke(
+                                                index == i ? Color.pine : .clear, lineWidth: 2))
+                                    }.buttonStyle(.plain)
+                                }
+                            }.padding(10)
+                        }.frame(height: 80)
+                    }
                 }
                 Divider()
                 inspector.frame(width: 245)
             }
-        }.frame(minWidth: 820, minHeight: 580).background(Color(nsColor: .windowBackgroundColor)).tint(.pine)
+        }.onChange(of: images.count) {
+            edits.removeAll()
+            redo.removeAll()
+        }.frame(minWidth: 880, minHeight: 580).background(Color(nsColor: .windowBackgroundColor)).tint(.pine)
             .dropDestination(for: URL.self) { urls, _ in
                 perform { try add(Documents.load(urls.filter(\.isFileURL))) }
                 return true
             }
             .onChange(of: pageMode) { format = pageMode ? "pdf" : "png" }
+    }
+    private var quickTools: some View {
+        HStack(spacing: 4) {
+            Button {
+                locked.toggle()
+            } label: {
+                EditorIcon("锁定位置", symbol: locked ? "lock.fill" : "lock.open", selected: locked)
+            }
+            Button {
+                split(true)
+            } label: {
+                EditorIcon("左右分割", symbol: "rectangle.split.2x1")
+            }.disabled(locked || pageMode)
+            Button {
+                split(false)
+            } label: {
+                EditorIcon("上下分割", symbol: "rectangle.split.1x2")
+            }.disabled(locked || pageMode)
+            Divider().frame(height: 19)
+            ForEach([Brush.rect, .arrow, .pen, .text, .number, .mosaic, .blur, .highlight, .eraser], id: \.self) {
+                brush in
+                Button {
+                    perform {
+                        let image = try pageMode ? images[index] : layout.render(images)
+                        SnowAir.shared.edit(image, brush: brush)
+                    }
+                } label: {
+                    EditorIcon("打开标注 · " + brush.rawValue, brush.glyph)
+                }
+            }
+            Divider().frame(height: 19)
+            Button {
+                undoLayout(false)
+            } label: {
+                EditorIcon("撤销布局", .undo)
+            }.disabled(edits.isEmpty || pageMode)
+            Button {
+                undoLayout(true)
+            } label: {
+                EditorIcon("重做布局", symbol: "arrow.uturn.forward")
+            }.disabled(redo.isEmpty || pageMode)
+        }.buttonStyle(.plain).disabled(images.isEmpty).padding(5)
+            .background(.regularMaterial, in: .rect(cornerRadius: 11))
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(.primary.opacity(0.08)))
+    }
+    private func dimension(_ horizontal: Bool) -> Binding<Int> {
+        Binding(
+            get: { horizontal ? layout.width : layout.height },
+            set: { raw in
+                rememberLayout()
+                let value = max(200, min(8000, raw))
+                let aspect = Double(layout.width) / Double(layout.height)
+                if horizontal {
+                    layout.width = value
+                    if ratioLocked { layout.height = min(8000, max(200, Int((Double(value) / aspect).rounded()))) }
+                } else {
+                    layout.height = value
+                    if ratioLocked { layout.width = min(8000, max(200, Int((Double(value) * aspect).rounded()))) }
+                }
+            })
+    }
+    private func measure(_ label: String, _ value: Binding<CGFloat>, limit: CGFloat = 100) -> some View {
+        HStack {
+            Text(label).fixedSize()
+            Slider(value: value, in: 0...limit, step: 1)
+            TextField(
+                label,
+                value: Binding(
+                    get: { Int(value.wrappedValue) }, set: { value.wrappedValue = max(0, min(limit, CGFloat($0))) }),
+                format: .number.grouping(.never)
+            )
+            .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 43)
+        }
     }
     func tile(_ i: Int, in size: CGSize) -> some View {
         let frames = layout.tiles(images.count)
@@ -353,6 +503,7 @@ struct Studio: View {
                     guard !locked else { return }
                     selection = i
                     if origin == nil {
+                        rememberLayout()
                         origin = f
                         layout.frames = frames
                         layout.layout = .free
@@ -374,16 +525,37 @@ struct Studio: View {
                         ForEach(Montage.Layout.allCases, id: \.self) { Text($0.rawValue) }
                     }
                     if layout.layout == .grid { Stepper("列数 \(layout.columns)", value: $layout.columns, in: 1...12) }
-                    Stepper("宽 \(layout.width) px", value: $layout.width, in: 200...8000, step: 100)
-                    Stepper("高 \(layout.height) px", value: $layout.height, in: 200...8000, step: 100)
-                    if layout.layout != .free {
-                        Slider(value: $layout.margin, in: 0...100) { Text("外框") }
-                        Slider(value: $layout.gap, in: 0...100) { Text("间距") }
+                    HStack {
+                        TextField("宽", value: dimension(true), format: .number.grouping(.never)).labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                        Button {
+                            rememberLayout()
+                            (layout.width, layout.height) = (layout.height, layout.width)
+                        } label: {
+                            Image(systemName: "arrow.left.arrow.right")
+                        }.help("交换宽高")
+                        TextField("高", value: dimension(false), format: .number.grouping(.never)).labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                        Button {
+                            ratioLocked.toggle()
+                        } label: {
+                            Image(systemName: ratioLocked ? "lock.fill" : "lock.open")
+                        }.help("锁定宽高比")
                     }
-                    Slider(value: $layout.corner, in: 0...150) { Text("圆角") }
+                    if layout.layout != .free {
+                        measure("外边框", $layout.margin)
+                        measure("间距", $layout.gap)
+                    }
+                    measure("圆角", $layout.corner, limit: 150)
                     ColorPicker("背景", selection: $layout.background)
                     Toggle("填满格子", isOn: $layout.fill)
                     Toggle("锁定位置", isOn: $locked)
+                }
+            }
+            if pageMode {
+                Section("页面") {
+                    measure("外边框", $pageMargin)
+                    ColorPicker("背景", selection: $pageColor)
                 }
             }
             if !images.isEmpty {
@@ -424,7 +596,11 @@ struct Studio: View {
                 if ["jpeg", "heic", "pptx"].contains(format) { Slider(value: $quality, in: 0.1...1) { Text("质量") } }
                 Button(pageMode ? "导出全部页面…" : "导出拼图…") {
                     perform {
-                        exportPages(pageMode ? images : [try layout.render(images)], format: format, quality: quality)
+                        let output =
+                            try pageMode
+                            ? Documents.insetPages(images, margin: Int(pageMargin), color: NSColor(pageColor))
+                            : [layout.render(images)]
+                        exportPages(output, format: format, quality: quality)
                     }
                 }.buttonStyle(.borderedProminent).disabled(images.isEmpty)
                 Button("打开标注") {
@@ -453,6 +629,7 @@ struct Studio: View {
     }
     func resize(_ factor: CGFloat) {
         var frames = layout.tiles(images.count)
+        rememberLayout()
         let f = frames[index]
         let w = max(0.025, min(f.width * factor, 1 - f.minX))
         let h = max(0.025, min(f.height * factor, 1 - f.minY))

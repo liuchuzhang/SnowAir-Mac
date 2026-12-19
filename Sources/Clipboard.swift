@@ -13,6 +13,7 @@ struct ClipItem: Identifiable {
 extension Clip {
     var kind: String {
         switch self {
+        case .mixed: return "图文"
         case .image: return "图片"
         case .files(let urls):
             if let url = urls.first {
@@ -36,12 +37,22 @@ extension Clip {
         case .files(let urls):
             return urls.first.flatMap { NSItemProvider(contentsOf: $0) } ?? NSItemProvider(object: title as NSString)
         case .text(let text): return NSItemProvider(object: text as NSString)
+        case .mixed:
+            let provider = NSItemProvider(object: title as NSString)
+            if let html = try? Self.html(parts(for: .single)) {
+                provider.registerDataRepresentation(forTypeIdentifier: UTType.html.identifier, visibility: .all) {
+                    done in
+                    done(Data(html.utf8), nil)
+                    return nil
+                }
+            }
+            return provider
         case .image(let image): return NSItemProvider(object: image.native)
         }
     }
     var thumbnail: CGImage? {
         switch self {
-        case .image(let image): return image
+        case .mixed(_, let image, _), .image(let image): return image
         case .text(let text): return Images.note(text)
         case .files(let urls): return Images.note(urls.map(\.lastPathComponent).joined(separator: "\n"))
         }
@@ -131,27 +142,46 @@ extension Images {
         if prefs.bool(forKey: "clipOCR") { recognize(item) }
     }
     func recognize(_ item: ClipItem) {
-        guard case .image(let image) = item.clip else { return }
+        guard let image = item.clip.picture else { return }
         Task {
             let text = await Task.detached(priority: .utility) { try? Recognition.read(image) }.value
             if let i = items.firstIndex(where: { $0.id == item.id }) { items[i].ocr = text ?? "" }
         }
     }
-    func copy(_ clip: Clip, paste: Bool = false) {
-        clip.write(to: .general)
-        last = NSPasteboard.general.changeCount
-        guard paste, let target = previous, !target.isTerminated else { return }
+    private var pendingPaste: Task<Void, Never>?
+    func copy(_ clip: Clip, paste: Bool = false, mode: ClipOutput = .merged) {
+        pendingPaste?.cancel()
+        guard paste, let target = previous, !target.isTerminated else {
+            clip.write(to: .general)
+            last = NSPasteboard.general.changeCount
+            return
+        }
         guard AXIsProcessTrusted() else {
+            clip.write(to: .general)
+            last = NSPasteboard.general.changeCount
             showError("已复制", "自动粘贴需要在系统设置的「辅助功能」中允许轻雪。")
             return
         }
+        let parts = clip.parts(for: mode)
+        parts[0].write(to: .general)
+        last = NSPasteboard.general.changeCount
+        let initial = last
         target.activate(options: [])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-            guard target.isActive else { return }
-            for down in [true, false] {
-                let event = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: down)
-                event?.flags = .maskCommand
-                event?.postToPid(target.processIdentifier)
+        pendingPaste = Task { [weak self] in
+            for (index, part) in parts.enumerated() {
+                do { try await Task.sleep(for: .milliseconds(index == 0 ? 160 : 360)) } catch { return }
+                guard let self, target.isActive, !Task.isCancelled, NSPasteboard.general.changeCount == initial else {
+                    return
+                }
+                if index > 0 {
+                    part.write(to: .general)
+                    self.last = NSPasteboard.general.changeCount
+                }
+                for down in [true, false] {
+                    let event = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: down)
+                    event?.flags = .maskCommand
+                    event?.postToPid(target.processIdentifier)
+                }
             }
         }
     }
@@ -186,6 +216,23 @@ extension Images {
     func pinWindow(_ value: Bool) { panel?.level = value ? .floating : .normal }
 }
 
+struct CardClick {
+    private(set) var preview: UUID?
+    private var last: UUID?
+    private var time = Date.distantPast
+    mutating func shouldOutput(_ id: UUID, double: Bool, now: Date = Date(), interval: TimeInterval) -> Bool {
+        if !double || (last == id && now.timeIntervalSince(time) <= interval) {
+            last = nil
+            preview = nil
+            return true
+        }
+        last = id
+        time = now
+        preview = preview == id ? nil : id
+        return false
+    }
+}
+
 struct ClipList: View {
     @ObservedObject var store: ClipStore
     var floating = false
@@ -193,6 +240,22 @@ struct ClipList: View {
     @State private var kind = "全部"
     @State private var tag = ""
     @State private var copied: UUID?
+    @State private var clicks = CardClick()
+    private var preview: UUID? { clicks.preview }
+    @AppStorage("clipOutput") private var output = ClipOutput.single.rawValue
+    var mode: ClipOutput { ClipOutput(rawValue: output) ?? .single }
+    private func outputCard(_ item: ClipItem) {
+        if multi {
+            if !selection.insert(item.id).inserted { selection.remove(item.id) }
+            return
+        }
+        guard clicks.shouldOutput(item.id, double: mode.doubleClick, interval: NSEvent.doubleClickInterval) else {
+            copied = nil
+            return
+        }
+        store.copy(item.clip, paste: floating && paste, mode: mode)
+        copied = item.id
+    }
     @State private var pinned = true
     @State private var selection = Set<UUID>()
     @State private var multi = false
@@ -229,14 +292,28 @@ struct ClipList: View {
             ).foregroundStyle(.secondary)
             if store.enabled {
                 HStack {
-                    TextField("搜索文字、文件名、标签或图片内容", text: $search).textFieldStyle(.roundedBorder)
+                    TextField("搜索剪贴板…", text: $search).textFieldStyle(.roundedBorder)
                     Picker("", selection: $kind) {
-                        ForEach(["全部", "收藏", "文字", "图片", "链接", "色值", "文件", "文件夹", "视频", "音乐"], id: \.self) { Text($0) }
+                        ForEach(["全部", "收藏", "文字", "图文", "图片", "链接", "色值", "文件", "文件夹", "视频", "音乐"], id: \.self) {
+                            Text($0)
+                        }
                     }.labelsHidden().frame(width: 90)
                     Picker("", selection: $tag) {
                         Text("全部标签").tag("")
                         ForEach(Set(store.items.map(\.tag).filter { !$0.isEmpty }).sorted(), id: \.self) { Text($0) }
                     }.labelsHidden().frame(width: 106)
+                }
+                HStack(spacing: 6) {
+                    ForEach(["全部", "收藏", "文字", "图文", "图片", "文件", "视频"], id: \.self) { category in
+                        Button(category) { kind = category }.buttonStyle(.plain).padding(.vertical, 4).padding(
+                            .horizontal, 5
+                        )
+                        .background(kind == category ? Color.pine.opacity(0.13) : .clear, in: .rect(cornerRadius: 6))
+                    }
+                    Spacer()
+                    Picker("输出", selection: $output) {
+                        ForEach(ClipOutput.allCases, id: \.rawValue) { Text($0.rawValue).tag($0.rawValue) }
+                    }.labelsHidden().frame(width: 110).onChange(of: output) { clicks = CardClick() }
                 }
                 if multi {
                     HStack {
@@ -274,21 +351,23 @@ struct ClipList: View {
                 ).labelsHidden()
             }
             Button {
-                store.copy(item.clip, paste: floating && paste)
-                copied = item.id
+                outputCard(item)
             } label: {
                 HStack {
-                    if case .image(let image) = item.clip {
-                        Image(decorative: image, scale: 1).resizable().scaledToFit().frame(width: 62, height: 48)
+                    if let image = item.clip.picture {
+                        Image(decorative: image, scale: 1).resizable().scaledToFit().frame(
+                            width: preview == item.id ? 168 : 62, height: preview == item.id ? 140 : 48)
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(String(item.clip.title.prefix(350))).lineLimit(2)
+                        Text(String(item.clip.title.prefix(preview == item.id ? 4000 : 350))).lineLimit(
+                            preview == item.id ? 14 : 2)
                         if !item.ocr.isEmpty { Text(String(item.ocr.prefix(150))).lineLimit(1).font(.caption) }
                         Text("\(item.clip.kind)   \(item.tag)  \(item.date.formatted(date:.omitted,time:.shortened))")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text(copied == item.id ? "已复制" : floating && paste ? "粘贴" : "复制").foregroundStyle(Color.pine)
+                    Text(copied == item.id ? "已复制" : (mode.doubleClick ? "双击" : "") + (floating && paste ? "粘贴" : "复制"))
+                        .foregroundStyle(Color.pine)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).onDrag { item.clip.provider }
             Button {
@@ -306,6 +385,11 @@ struct ClipList: View {
                 Button("贴屏") { SnowAir.shared.pinClip(item.clip) }
                 Button("加入晾衣架") { SnowAir.shared.shelf.append(item.clip) }
                 switch item.clip {
+                case .mixed(let text, let image, _):
+                    Button("只复制文字") { store.copy(.text(text)) }
+                    Button("只复制图片") { store.copy(.image(image)) }
+                    Button("翻译文字") { SnowAir.shared.showText(text, translate: true) }
+                    Button("识别图片") { store.recognize(item) }
                 case .image(let image):
                     Button("识别并加入搜索") { store.recognize(item) }
                     Button("标注") { SnowAir.shared.edit(image) }
@@ -407,7 +491,7 @@ struct ShelfBar: View {
                             copied = item.id
                         } label: {
                             VStack {
-                                if case .image(let image) = item.clip {
+                                if let image = item.clip.picture {
                                     Image(decorative: image, scale: 1).resizable().scaledToFit().frame(height: 51)
                                 } else {
                                     Text(String(item.clip.title.prefix(180))).lineLimit(3).frame(height: 51)

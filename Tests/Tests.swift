@@ -28,6 +28,13 @@ enum Tests {
     }
 
     @MainActor static func main() async throws {
+        if CommandLine.arguments.contains("--overlay") {
+            Preferences.register()
+            _ = NSApplication.shared
+            NSApp.setActivationPolicy(.prohibited)
+            try overlayTests()
+            return
+        }
         if CommandLine.arguments.contains("--movie") {
             try await movieTests()
             return
@@ -56,6 +63,17 @@ enum Tests {
             Display.pixels(
                 CGRect(x: 120, y: 40, width: 101, height: 93), in: CGSize(width: 1440, height: 900), width: 2880,
                 height: 1800) == CGRect(x: 240, y: 80, width: 202, height: 186), "Retina 坐标")
+        let secondary = CGRect(x: -1920, y: 120, width: 1920, height: 1080)
+        let area = CGRect(x: 130, y: 80, width: 700, height: 500)
+        check(
+            RecordingOutline.frame(for: area, on: secondary) == CGRect(x: -1793, y: 617, width: 706, height: 506),
+            "录制选框在副屏上反转纵坐标并外扩")
+        check(
+            RecordingOutline.frame(for: CGRect(origin: .zero, size: secondary.size), on: secondary) == secondary,
+            "全屏录制四条边均在屏内")
+        check(
+            RecordingOutline.frame(for: CGRect(x: 0, y: 0, width: 210, height: 128), on: secondary)
+                == CGRect(x: -1920, y: 1069, width: 213, height: 131), "贴边框选不溢出显示器")
         let defaults = Tool.allCases.filter { $0.defaultMapping.1 != "关闭" }
         check(Set(defaults) == [.area, .record, .board, .clipboard, .translate], "默认只注册五个全局快捷键")
         check(
@@ -101,6 +119,7 @@ enum Tests {
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 890, height: 600), styleMask: [.borderless], backing: .buffered,
             defer: false)
+        try recordingUITests()
         var invoked = [ShotAction]()
         let toolbar = CaptureToolbar(width: 890, liveArea: true) { invoked.append($0) }
         let limited = CaptureToolbar(width: 550, liveArea: false) { _ in }
@@ -110,7 +129,8 @@ enum Tests {
             }, "选区工具栏全部采用原版图标和悬停说明")
         check(Brush.allCases.allSatisfy { $0.glyph.path != nil }, "标注图标资源完整")
         check(
-            limited.frame.width <= 550 && limited.buttons.allSatisfy { $0.isEnabled != $0.command.needsLiveArea },
+            limited.frame.width <= 550
+                && limited.buttons.allSatisfy { $0.isEnabled == (!$0.command.needsLiveArea && $0.command != .undo) },
             "窄屏与回溯限制")
         check(
             limited.buttons.allSatisfy { toolbarItem in
@@ -119,9 +139,38 @@ enum Tests {
             }, "工具栏悬停手形与禁用箭头")
         check(toolbar.buttons.suffix(3).map(\.command) == [.save, .cancel, .copy], "原版保存、取消、完成顺序")
         for button in toolbar.buttons { button.performClick(nil) }
-        check(invoked == toolbar.buttons.map(\.command), "各图标独立响应点击")
+        check(invoked == toolbar.buttons.filter(\.isEnabled).map(\.command), "各图标独立响应点击")
+        toolbar.configureDrawing(.arrow, liveArea: true)
+        check(
+            toolbar.buttons.filter(\.selected).map(\.command) == [.annotate(.arrow)]
+                && toolbar.buttons.allSatisfy { !$0.command.needsLiveArea || !$0.isEnabled }, "原位标注高亮画笔并禁用实时捕获")
+        toolbar.buttons.first { $0.command == .undo }?.performClick(nil)
+        check(invoked.last == .undo, "原位标注可撤销")
+        toolbar.configureDrawing(nil, liveArea: true)
         let toolbarHost = NSView(frame: NSRect(x: 0, y: 0, width: 890, height: 600))
         window.contentView = toolbarHost
+        let inline = Drawing(a)
+        let pad = Pad(inline)
+        pad.frame = CGRect(x: 40, y: 90, width: 180, height: 200)
+        toolbarHost.addSubview(pad)
+        func mouse(_ type: NSEvent.EventType, _ p: CGPoint) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type, location: pad.convert(p, to: nil), modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        }
+        let start = CGPoint(x: 20, y: 10)
+        let end = CGPoint(x: 90, y: 130)
+        pad.mouseDown(with: mouse(.leftMouseDown, start))
+        pad.mouseDragged(with: mouse(.leftMouseDragged, end))
+        pad.mouseUp(with: mouse(.leftMouseUp, end))
+        check(
+            inline.marks.first?.points == [CGPoint(x: 40, y: 20), CGPoint(x: 180, y: 260)]
+                && inline.render()?.size == a.size, "选区内拖动画箭头保留 Retina 像素坐标")
+        pad.rightMouseDown(with: mouse(.rightMouseDown, end))
+        check(inline.marks.isEmpty, "右键撤销选区内标注")
+        inline.redo()
+        check(inline.marks.count == 1, "原位标注可重做")
+        pad.removeFromSuperview()
         toolbarHost.addSubview(toolbar)
         toolbar.setFrameOrigin(NSPoint(x: 24, y: 28))
         for (style, name) in [(NSAppearance.Name.aqua, "toolbar-light"), (.darkAqua, "toolbar-dark")] {
@@ -163,8 +212,21 @@ enum Tests {
         window.contentView = studio
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.4))
         try snapshot(studio, "studio")
+        let translate = NSHostingView(rootView: TextPanel(text: "", image: nil, translate: true))
+        window.contentView = translate
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.24))
+        try snapshot(translate, "translate")
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
+        for first in [true, false] {
+            Clip.mixed("雪", annotated, imageFirst: first).write(to: board)
+            guard case .mixed(let string, let picture, let actualOrder) = Clip.read(board) else {
+                throw Failure("图文读取失败")
+            }
+            check(
+                string == "雪" && actualOrder == first && picture.size == annotated.size
+                    && board.string(forType: .html) != nil, first ? "独立剪贴板先图后文" : "独立剪贴板先文后图")
+        }
         Clip.text("SnowAir").write(to: board)
         check(Clip.read(board)?.title == "SnowAir", "独立剪贴板读写")
         board.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))

@@ -165,7 +165,10 @@ final class Pad: NSView {
     var moving: Int?
     var lastPoint: CGPoint?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func rightMouseDown(with event: NSEvent) { model.undo() }
+    override func rightMouseDown(with event: NSEvent) {
+        model.undo()
+        needsDisplay = true
+    }
     override var isFlipped: Bool { true }
     var ratio: CGFloat { max(0.001, bounds.width / CGFloat(model.image.width)) }
     init(_ model: Drawing) {
@@ -210,7 +213,8 @@ final class Pad: NSView {
             }
         } else if mark.brush == .text || mark.brush == .watermark {
             if let text = inputText(
-                mark.brush.rawValue, initial: mark.brush == .watermark ? Preferences.value("watermark") : ""),
+                mark.brush.rawValue, initial: mark.brush == .watermark ? Preferences.value("watermark") : "",
+                above: window),
                 !text.isEmpty
             {
                 mark.text = text
@@ -381,6 +385,10 @@ extension SnowAir {
             model.pages = [image]
             model.color = .blue
         }
+        edit(model)
+    }
+    func edit(_ model: Drawing) {
+        let board = model.board
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 940, height: 640),
             styleMask: [.closable, .titled, .resizable, .miniaturizable], backing: .buffered, defer: false)

@@ -12,19 +12,25 @@ struct Record: Codable, Identifiable {
     var files: [URL]?
     var data: Data?
     var ocr: String?
+    var imageFirst: Bool?
     mutating func set(_ clip: Clip) throws {
         switch clip {
+        case .mixed(let value, let image, let first):
+            text = value
+            imageFirst = first
+            data = try PictureType.png.encode(image)
         case .image(let image): data = try PictureType.png.encode(image)
         case .text(let value): text = value
         case .files(let urls): files = urls
         }
     }
     var clip: Clip? {
-        if let text { return .text(text) }
+        if let text, data == nil { return .text(text) }
         if let files { return .files(files) }
         guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
             let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else { return nil }
+        if let text { return .mixed(text, image, imageFirst: imageFirst ?? false) }
         return .image(image)
     }
     static func retained(_ date: Date, days: Int, now: Date = Date()) -> Bool {
@@ -231,12 +237,15 @@ struct StorageOptions: View {
     }
 }
 
-@MainActor func inputText(_ title: String, initial: String = "") -> String? {
+@MainActor func inputText(_ title: String, initial: String = "", above window: NSWindow? = nil) -> String? {
     let panel = NSAlert()
     panel.messageText = title
     let field = NSTextField(frame: CGRect(x: 0, y: 0, width: 300, height: 26))
     field.stringValue = initial
     panel.accessoryView = field
+    if let window, window.level.rawValue >= NSWindow.Level.floating.rawValue {
+        panel.window.level = NSWindow.Level(rawValue: window.level.rawValue + 1)
+    }
     panel.window.initialFirstResponder = field
     panel.addButton(withTitle: "确定")
     panel.addButton(withTitle: "取消")

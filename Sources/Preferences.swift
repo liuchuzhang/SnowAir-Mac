@@ -10,7 +10,8 @@ enum Preferences {
         "delay": 3, "showLens": true, "guides": false, "autoSave": false, "autoFile": false,
         "imageType": "png", "quality": 0.9, "nameFormat": "yyyy-MM-dd HH.mm.ss.SSS",
         "ignoreApps": "", "clipIgnore": "", "shotLimit": 20, "days": 7, "clipLimit": 60,
-        "clipOCR": false, "recordCursor": true, "recordClicks": false, "mic": false, "fps": 30, "videoLimit": 2160,
+        "clipOCR": false, "clipOutput": ClipOutput.single.rawValue, "recordCursor": true, "recordClicks": false,
+        "mic": false, "fps": 30, "videoLimit": 2160,
         "animationType": "gif", "animationFPS": 10, "animationLimit": 960, "videoCodec": "h264",
         "pinBorder": true, "pinColor": "green", "pinWidth": 1, "pinRadius": 0, "pinWheel": "zoom", "doubleMini": false,
         "autoPinOCR": false, "pinOpacity": 1.0,
@@ -21,7 +22,7 @@ enum Preferences {
         "theme": 0, "keysOff": false, "targetLanguage": "zh-Hans", "toolbarSize": 28,
         "pasteAfterCopy": false, "clipboardPopup": true, "toolbarAlign": "center", "editorKeys": [String: String](),
         "order": [String](),
-        "captureMouse": false, "trailCount": 0, "trayTint": "auto",
+        "toolbarTheme": "auto", "captureMouse": false, "trailCount": 0, "trayTint": "auto",
         "leftAction": "无", "rightAction": "无", "scrollAction": "无", "gestureModifier": "⌥",
         "askCancel": false, "pinScale": 100, "lensSize": 10, "recordPanel": true, "micID": "", "recordHighlight": false,
     ]
@@ -182,6 +183,7 @@ struct OptionsView: View {
     @AppStorage("showLens") var lens = true
     @AppStorage("guides") var guides = false
     @AppStorage("trailCount") var trailCount = 0
+    @AppStorage("toolbarTheme") var toolbarTheme = "auto"
     @AppStorage("captureMouse") var mouse = false
     @AppStorage("delay") var delay = 3
     @AppStorage("ignoreApps") var ignore = ""
@@ -226,6 +228,7 @@ struct OptionsView: View {
     @AppStorage("clipOCR") var clipOCR = false
     @AppStorage("clipLimit") var clipLimit = 60
     @AppStorage("clipboardPopup") var popup = true
+    @AppStorage("clipOutput") var clipOutput = ClipOutput.single.rawValue
     @AppStorage("pasteAfterCopy") var paste = false
     @AppStorage("days") var days = 7
     @AppStorage("shotLimit") var shotLimit = 20
@@ -370,8 +373,7 @@ struct OptionsView: View {
                     }
                 }
             }
-            Toggle("录制控制浮窗", isOn: $recordPanel).disabled(!ignore.isEmpty)
-            if !ignore.isEmpty { Text("已设置排除应用，请从菜单栏控制录制。").font(.caption) }
+            Toggle("录制控制浮窗", isOn: $recordPanel)
             Toggle("高亮鼠标位置", isOn: $highlight)
             Toggle("显示光标", isOn: $cursor)
             Toggle("显示点击效果", isOn: $clicks).disabled(!cursor)
@@ -393,6 +395,34 @@ struct OptionsView: View {
         }
     }
     @ViewBuilder var annotation: some View {
+        Section("截图工具栏外观") {
+            HStack {
+                Text("拖动图标可排序，点按可关闭或恢复。").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("恢复工具栏") {
+                    order = Brush.allCases
+                    disabled = []
+                    prefs.set([String](), forKey: "order")
+                    prefs.set(disabled, forKey: "disabledTools")
+                    size = 28
+                    align = "center"
+                    toolbarTheme = "auto"
+                }
+            }
+            toolGrid(false)
+            Divider()
+            if !disabled.isEmpty { toolGrid(true) }
+            Picker("工具栏主题", selection: $toolbarTheme) {
+                Text("跟随应用").tag("auto")
+                Text("亮色").tag("light")
+                Text("深色").tag("dark")
+            }.pickerStyle(.segmented)
+            Picker("工具栏对齐", selection: $align) {
+                Text("左侧").tag("left")
+                Text("居中").tag("center")
+                Text("右侧").tag("right")
+            }
+        }
         Section("初始属性") {
             Picker("标注工具", selection: $brush) {
                 ForEach(Brush.allCases, id: \.self) { Text($0.rawValue).tag($0.rawValue) }
@@ -459,6 +489,33 @@ struct OptionsView: View {
             }
         }
     }
+    private func toolGrid(_ hidden: Bool) -> some View {
+        LazyVGrid(
+            columns: [GridItem(.adaptive(minimum: CGFloat(size + 7)), spacing: 6)], alignment: .leading, spacing: 6
+        ) {
+            ForEach(order.filter { disabled.contains($0.rawValue) == hidden }, id: \.self) { tool in
+                Button {
+                    if hidden { disabled.removeAll { $0 == tool.rawValue } } else { disabled.append(tool.rawValue) }
+                    prefs.set(disabled, forKey: "disabledTools")
+                } label: {
+                    EditorIcon(tool.rawValue, tool.glyph, side: CGFloat(size + 5))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.primary.opacity(0.14)))
+                        .opacity(hidden ? 0.5 : 1)
+                }.buttonStyle(.plain).draggable(tool.rawValue)
+                    .dropDestination(for: String.self) { values, _ in
+                        guard let id = values.first, let item = Brush(rawValue: id), item != tool,
+                            let from = order.firstIndex(of: item), let to = order.firstIndex(of: tool)
+                        else { return false }
+                        order.remove(at: from)
+                        order.insert(item, at: to)
+                        prefs.set(order.map(\.rawValue), forKey: "order")
+                        return true
+                    }
+            }
+        }.padding(9).background(Color(nsColor: .windowBackgroundColor), in: .rect(cornerRadius: 10))
+            .environment(\.colorScheme, toolbarTheme == "dark" ? .dark : toolbarTheme == "light" ? .light : scheme)
+    }
+    @Environment(\.colorScheme) private var scheme
     func move(_ brush: Brush, _ offset: Int) {
         guard let i = order.firstIndex(of: brush), order.indices.contains(i + offset) else { return }
         order.swapAt(i, i + offset)
@@ -507,6 +564,10 @@ struct OptionsView: View {
         }
         Section("剪贴板") {
             Toggle("快捷键打开浮窗", isOn: $popup)
+            Picker("剪贴板输出", selection: $clipOutput) {
+                ForEach(ClipOutput.allCases, id: \.rawValue) { Text($0.rawValue).tag($0.rawValue) }
+            }
+            Text("双击模式下单击预览。自动粘贴时，连续模式按顺序粘贴图文，合并模式一次粘贴富文本。").font(.caption).foregroundStyle(.secondary)
             Toggle("点按复制后粘贴到前台应用（需辅助功能）", isOn: $paste)
             Toggle("自动识别图片中的文字", isOn: $clipOCR)
             TextField("排除应用", text: $clipIgnore, prompt: Text("应用名或 Bundle ID，逗号分隔"))

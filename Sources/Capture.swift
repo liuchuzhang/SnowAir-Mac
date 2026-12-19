@@ -9,8 +9,13 @@ extension Tool {
 struct Display {
     let screen: NSScreen
     let source: SCDisplay
-    let filter: SCContentFilter
     let snapshot: CGImage
+
+    @MainActor func output(_ rect: CGRect, drawing: Drawing?) -> CGImage? {
+        // Never fall back to an unredacted image on a rendering failure.
+        if let drawing { return drawing.render() }
+        return Images.detachedCrop(snapshot, to: pixels(rect))
+    }
 
     static func pixels(_ rect: CGRect, in size: CGSize, width: Int, height: Int) -> CGRect {
         rect.applying(CGAffineTransform(scaleX: CGFloat(width) / size.width, y: CGFloat(height) / size.height))
@@ -34,7 +39,7 @@ struct Display {
         config.height = Int(screen.frame.height * screen.backingScaleFactor)
         config.showsCursor = prefs.bool(forKey: "captureMouse")
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        return Display(screen: screen, source: display, filter: filter, snapshot: image)
+        return Display(screen: screen, source: display, snapshot: image)
     }
 }
 
@@ -154,8 +159,10 @@ final class Capture {
                     window.acceptsMouseMovedEvents = true
                     let view = Selection(
                         display, tool, windows: content.windows.filter { $0.owningApplication?.ignored != true }
-                    ) { [weak self] selectedDisplay, rect, target, action, brush in
-                        self?.select(selectedDisplay, rect: rect, target: target, tool: action, brush: brush)
+                    ) { [weak self] selectedDisplay, rect, target, action, drawing, options in
+                        self?.select(
+                            selectedDisplay, rect: rect, target: target, tool: action, drawing: drawing,
+                            options: options)
                     }
                     window.contentView = view
                     window.setFrame(screen.frame, display: true)
@@ -168,7 +175,9 @@ final class Capture {
         }
     }
 
-    private func select(_ display: Display, rect: CGRect?, target: SCWindow?, tool: Tool, brush: Brush?) {
+    private func select(
+        _ display: Display, rect: CGRect?, target: SCWindow?, tool: Tool, drawing: Drawing?, options: RecordingOptions?
+    ) {
         guard !overlays.isEmpty else { return }
         overlays.forEach { $0.close() }
         overlays.removeAll()
@@ -198,8 +207,8 @@ final class Capture {
                     }
                 } catch { fail(error) }
             }
-        } else if tool == .record || tool == .animate {
-            record(display, rect, animated: tool == .animate)
+        } else if let options {
+            record(display, rect, options: options)
         } else if tool == .mirror {
             reset()
             if let image = Images.detachedCrop(display.snapshot, to: display.pixels(rect)) {
@@ -221,8 +230,8 @@ final class Capture {
                 case .failure(let error): self.fail(error)
                 }
             }
-        } else if let image = Images.detachedCrop(display.snapshot, to: display.pixels(rect)) {
-            complete(image, tool, brush: brush)
+        } else if let image = display.output(rect, drawing: drawing) {
+            complete(image, tool, drawing: drawing)
             if [.area, .delay].contains(tool) { rememberFrame(display, rect, crop: image) }
         } else {
             fail(Failure("选区无效，请重试。"))
@@ -230,18 +239,19 @@ final class Capture {
     }
 
     func finishScroll() { scroll?.finish() }
-    func stopRecording() { recorder?.stop() }
+    func stopRecording(copy: Bool = false) { recorder?.stop(copy: copy) }
     func cancelRecording() { recorder?.stop(discard: true) }
     func togglePause() {
         if let recorder { recorder.pause() } else if let scroll { scroll.togglePause() } else { NSSound.beep() }
     }
-    private func record(_ display: Display, _ rect: CGRect, animated: Bool) {
-        let recorder = MovieSession(display, rect: rect, animated: animated)
+    private func record(_ display: Display, _ rect: CGRect, options: RecordingOptions) {
+        let recorder = MovieSession(display, rect: rect, options: options)
         self.recorder = recorder
         app.recording = true
         app.recordState("录制中")
         recorder.start { [weak self] result in
             guard let self else { return }
+            let copyResult = self.recorder?.copyResult == true
             self.endRecording()
             switch result {
             case .failure(is CancellationError): self.reset(restore: true)
@@ -249,7 +259,11 @@ final class Capture {
             case .success(let url):
                 self.reset()
                 self.app.archive.media.insert(Record(group: "video", files: [url]), at: 0)
-                NSWorkspace.shared.activateFileViewerSelecting([url])
+                if copyResult {
+                    Clip.files([url]).write(to: .general)
+                } else {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
             }
         }
     }
@@ -260,9 +274,9 @@ final class Capture {
         app.refreshMenu()
     }
 
-    private func complete(_ image: CGImage, _ tool: Tool, brush: Brush? = nil) {
+    private func complete(_ image: CGImage, _ tool: Tool, drawing: Drawing? = nil) {
         reset()
-        app.receive(image, tool: tool, brush: brush)
+        app.receive(image, tool: tool, drawing: drawing)
     }
 
     private func fail(_ error: Error) {
@@ -299,15 +313,18 @@ private final class Selection: NSView {
         ].map { CGPoint(x: $0.0, y: $0.1) }
     }
     private let tool: Tool
-    private let done: (Display, CGRect?, SCWindow?, Tool, Brush?) -> Void
+    private var recording: RecordingOptions?
+    private let done: (Display, CGRect?, SCWindow?, Tool, Drawing?, RecordingOptions?) -> Void
     private var cursor: CGPoint?
     private var toolbar: CaptureToolbar?
+    private var pad: Pad?
+    private var liveArea: Bool { trailIndex == 0 && min(selection.width, selection.height) >= 64 }
     private var dragOrigin: CGPoint?
     private var dragFrame = CGRect.zero
     private var color: String?
-    private func finish(_ rect: CGRect?, _ window: SCWindow?, _ action: Tool? = nil, brush: Brush? = nil) {
+    private func finish(_ rect: CGRect?, _ window: SCWindow?, _ action: Tool? = nil) {
         NSCursor.arrow.set()
-        done(display, rect, window, action ?? tool, brush)
+        done(display, rect, window, action ?? tool, pad?.model, recording)
     }
     private let windows: [SCWindow]
     private var start: CGPoint?
@@ -316,7 +333,7 @@ private final class Selection: NSView {
     private var hint: String {
         switch tool {
         case .window, .windowMirror: return "单击选择窗口"
-        case .record, .animate: return "拖选后开始录制 · 菜单栏停止"
+        case .record, .animate: return "拖选录制范围 · 按 R 复用选区 · 回车开始"
         case .scroll: return "框选滚动内容，避开固定栏"
         default: return "拖动选择区域 · C 复制色值 · 空格复用选区" + (trail.isEmpty ? "" : " · ↑↓ 回溯")
         }
@@ -324,11 +341,12 @@ private final class Selection: NSView {
 
     init(
         _ display: Display, _ tool: Tool, windows: [SCWindow],
-        done: @escaping (Display, CGRect?, SCWindow?, Tool, Brush?) -> Void
+        done: @escaping (Display, CGRect?, SCWindow?, Tool, Drawing?, RecordingOptions?) -> Void
     ) {
         self.display = display
         current = display
         self.tool = tool
+        if tool == .record || tool == .animate { recording = RecordingOptions(animated: tool == .animate) }
         self.done = done
         self.windows = windows.filter { $0.windowLayer == 0 && $0.frame.width > 20 && $0.frame.height > 20 }
         image = NSImage(cgImage: display.snapshot, size: display.screen.frame.size)
@@ -338,7 +356,7 @@ private final class Selection: NSView {
                 rect: .zero,
                 options: [.inVisibleRect, .activeAlways, .cursorUpdate, .mouseMoved, .mouseEnteredAndExited],
                 owner: self, userInfo: nil))
-        if allowsTools {
+        if allowsTools && recording == nil {
             trail = SnowAir.shared.capture.trail.frames.filter {
                 $0.screenID == display.source.displayID && $0.image.size == display.snapshot.size
                     && bounds.contains($0.rect)
@@ -352,6 +370,8 @@ private final class Selection: NSView {
     private func updatePointer(at point: CGPoint) {
         if let toolbar, toolbar.frame.contains(point) {
             toolbar.pointer(at: toolbar.convert(point, from: self)).set()
+        } else if let pad {
+            (pad.model.brush == .move && selection.contains(point) ? NSCursor.openHand : .crosshair).set()
         } else if let index = resizeHandle ?? (toolbar == nil ? nil : handle(at: point)) {
             let positions: [NSCursor.FrameResizePosition] = [
                 .topLeft, .top, .topRight, .right, .bottomRight, .bottom, .bottomLeft, .left,
@@ -368,7 +388,15 @@ private final class Selection: NSView {
     override func cursorUpdate(with event: NSEvent) { updatePointer(at: convert(event.locationInWindow, from: nil)) }
     override func mouseEntered(with event: NSEvent) { cursorUpdate(with: event) }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if toolbar != nil, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
+        if let pad, event.charactersIgnoringModifiers?.lowercased() == "z" {
+            let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if mods == .command || mods == [.command, .shift] {
+                if mods.contains(.shift) { pad.model.redo() } else { pad.model.undo() }
+                pad.needsDisplay = true
+                return true
+            }
+        }
+        if recording == nil, toolbar != nil, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
             if event.charactersIgnoringModifiers == "c" {
                 selectTool(.copy)
                 return true
@@ -385,7 +413,7 @@ private final class Selection: NSView {
         case 53: finish(nil, nil)
         case 126, 125:
             let next = trailIndex + (event.keyCode == 126 ? 1 : -1)
-            guard start == nil, dragOrigin == nil, (0...trail.count).contains(next) else { return }
+            guard pad == nil, start == nil, dragOrigin == nil, (0...trail.count).contains(next) else { return }
             if trailIndex == 0 { liveSelection = selection }
             trailIndex = next
             if next == 0 {
@@ -394,7 +422,7 @@ private final class Selection: NSView {
             } else {
                 let old = trail[next - 1]
                 display = Display(
-                    screen: current.screen, source: current.source, filter: current.filter, snapshot: old.image)
+                    screen: current.screen, source: current.source, snapshot: old.image)
                 selection = old.rect
             }
             color = nil
@@ -404,13 +432,22 @@ private final class Selection: NSView {
             toolbar = nil
             if !selection.isEmpty { showToolbar() } else { NSCursor.crosshair.set() }
             needsDisplay = true
-        case 36:
-            if tool.picksWindow {
+        case 36, 76:
+            if recording != nil {
+                if selection.isEmpty {
+                    selection = bounds
+                    showToolbar()
+                    needsDisplay = true
+                } else {
+                    selectTool(.startVideo)
+                }
+            } else if tool.picksWindow {
                 if let target { finish(selection, target) }
             } else {
                 finish(selection.isEmpty ? bounds : selection, nil)
             }
-        case 49:
+        case 49, 15:
+            guard pad == nil else { return }
             if let value = prefs.string(forKey: "lastRect"), !tool.picksWindow {
                 let rect = NSRectFromString(value)
                 if bounds.contains(rect), rect.width >= minimum, rect.height >= minimum {
@@ -419,7 +456,7 @@ private final class Selection: NSView {
                     needsDisplay = true
                 }
             }
-        case 8:
+        case 8 where recording == nil && pad == nil:
             if let color {
                 Clip.text(color).write(to: .general)
                 finish(nil, nil)
@@ -428,12 +465,14 @@ private final class Selection: NSView {
         }
     }
     override func rightMouseDown(with event: NSEvent) { finish(nil, nil) }
-    var minimum: CGFloat { [.record, .animate, .scroll, .mirror].contains(tool) ? 64 : 2 }
-    var allowsTools: Bool { [.area, .delay].contains(tool) && !SnowAir.shared.autoCopy && !SnowAir.shared.autoQuit }
+    var minimum: CGFloat { recording != nil || [.scroll, .mirror].contains(tool) ? 64 : 2 }
+    var allowsTools: Bool {
+        recording != nil || ([.area, .delay].contains(tool) && !SnowAir.shared.autoCopy && !SnowAir.shared.autoQuit)
+    }
     func showToolbar() {
         toolbar?.removeFromSuperview()
         let bar = CaptureToolbar(
-            width: bounds.width, liveArea: trailIndex == 0 && min(selection.width, selection.height) >= 64
+            width: bounds.width, liveArea: liveArea, recording: recording
         ) { [weak self] action in
             self?.selectTool(action)
         }
@@ -451,25 +490,75 @@ private final class Selection: NSView {
         toolbar = bar
         if let window { updatePointer(at: convert(window.mouseLocationOutsideOfEventStream, from: nil)) }
     }
+    private func annotate(_ brush: Brush) {
+        guard let toolbar else { return }
+        if let pad {
+            if pad.model.brush != brush {
+                pad.model.brush = brush
+            } else if pad.model.marks.isEmpty {
+                pad.removeFromSuperview()
+                self.pad = nil
+            } else {
+                pad.model.brush = .move
+            }
+        } else {
+            guard let image = display.output(selection, drawing: nil) else {
+                NSSound.beep()
+                return
+            }
+            let model = Drawing(image)
+            model.width = min(16, max(1, prefs.double(forKey: "strokeWidth")))
+            model.brush = brush
+            let pad = Pad(model)
+            pad.frame = selection
+            addSubview(pad, positioned: .below, relativeTo: toolbar)
+            self.pad = pad
+        }
+        toolbar.configureDrawing(pad?.model.brush, liveArea: liveArea)
+        window?.makeFirstResponder(self)
+        needsDisplay = true
+    }
     private func selectTool(_ action: ShotAction) {
         switch action {
+        case .startVideo:
+            guard let recording, selection.width >= 64, selection.height >= 64 else { return }
+            if recording.animated && Preferences.value("animationType") == "webp" && Movie.ffmpeg == nil {
+                finish(nil, nil)
+                showError("无法录制 WebP", "请安装 Homebrew FFmpeg 或选择 GIF / APNG。")
+                return
+            }
+            finish(selection, nil, recording.animated ? .animate : .record)
+            return
+        case .speaker, .microphone, .animation:
+            if action == .speaker { recording?.audio.toggle() }
+            if action == .microphone { recording?.mic.toggle() }
+            if action == .animation { recording?.animated.toggle() }
+            if let recording { toolbar?.configureRecording(recording) }
+            needsDisplay = true
+            return
         case .annotate(let brush):
-            finish(selection, nil, .area, brush: brush)
+            annotate(brush)
+            return
+        case .undo:
+            pad?.model.undo()
+            pad?.needsDisplay = true
             return
         case .cancel:
             finish(nil, nil)
             return
         case .save, .copy: break
         case .tool(let chosen):
-            if chosen == .animate && Preferences.value("animationType") == "webp" && Movie.ffmpeg == nil {
-                finish(nil, nil)
-                showError("无法录制 WebP", "请安装 Homebrew FFmpeg 或选择 GIF / APNG。")
+            if chosen == .record || chosen == .animate {
+                recording = RecordingOptions(animated: chosen == .animate)
+                trail.removeAll()
+                showToolbar()
+                needsDisplay = true
                 return
             }
             finish(selection, nil, chosen)
             return
         }
-        if let crop = Images.detachedCrop(display.snapshot, to: display.pixels(selection)) {
+        if let crop = display.output(selection, drawing: pad?.model) {
             let app = SnowAir.shared
             app.remember(crop)
             app.capture.rememberFrame(display, selection, crop: crop)
@@ -486,12 +575,13 @@ private final class Selection: NSView {
                 }
             }
         } else {
-            finish(nil, nil)
+            NSSound.beep()
         }
     }
     func updateCursor(_ event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         updatePointer(at: p)
+        if pad != nil { return }
         if let toolbar, toolbar.frame.contains(p) { return }
         cursor = p
         let pixel = display.pixels(CGRect(origin: p, size: CGSize(width: 1, height: 1)))
@@ -514,6 +604,7 @@ private final class Selection: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard pad == nil else { return }
         if tool.picksWindow {
             mouseMoved(with: event)
             if let target { finish(selection, target) }
@@ -526,7 +617,7 @@ private final class Selection: NSView {
             dragOrigin = p
         } else if toolbar != nil && selection.contains(p) {
             if event.clickCount == 2 {
-                finish(selection, nil)
+                if recording != nil { selectTool(.startVideo) } else { finish(selection, nil) }
                 return
             }
             dragOrigin = p
@@ -598,7 +689,7 @@ private final class Selection: NSView {
             let border = NSBezierPath(rect: selection)
             border.lineWidth = 2
             border.stroke()
-            if toolbar != nil {
+            if toolbar != nil && pad == nil {
                 for point in handles {
                     let dot = NSBezierPath(ovalIn: CGRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8))
                     NSColor.white.setFill()
@@ -635,9 +726,15 @@ private final class Selection: NSView {
             }
         }
         let pixels = display.pixels(selection)
-        let prefix = trailIndex == 0 ? "" : "回溯 \(trailIndex)/\(trail.count)  ·  ↓ 返回  ·  "
+        let mode = recording.map {
+            $0.animated
+                ? (Preferences.value("animationType") == "png"
+                    ? "APNG" : Preferences.value("animationType").uppercased()) : "MP4"
+        }
+        let prefix =
+            trailIndex == 0 ? (mode.map { $0 + "  ·  " } ?? "") : "回溯 \(trailIndex)/\(trail.count)  ·  ↓ 返回  ·  "
         let text =
-            (prefix
+            (prefix + (pad.map { $0.model.brush.rawValue + "  ·  回车继续编辑  ·  " } ?? "")
             + (selection.isEmpty
                 ? "\(tool.info.title)  ·  \(hint)  ·  Esc 取消" : "\(Int(pixels.width)) × \(Int(pixels.height))"))
             as NSString
@@ -648,7 +745,12 @@ private final class Selection: NSView {
         let x =
             selection.isEmpty
             ? (bounds.width - size.width) / 2 : min(max(14, selection.minX), bounds.width - size.width - 16)
-        let y = selection.isEmpty ? 76 : max(15, selection.minY - 34)
+        var y = selection.isEmpty ? 76 : max(15, selection.minY - 34)
+        if let toolbar,
+            toolbar.frame.intersects(CGRect(x: x - 12, y: y - 7, width: size.width + 24, height: size.height + 14))
+        {
+            y = toolbar.frame.minY > 45 ? toolbar.frame.minY - 34 : min(bounds.height - 32, toolbar.frame.maxY + 14)
+        }
         let box = CGRect(origin: CGPoint(x: x, y: y), size: size)
         NSColor.black.withAlphaComponent(0.78).setFill()
         NSBezierPath(roundedRect: box.insetBy(dx: -12, dy: -7), xRadius: 8, yRadius: 8).fill()
@@ -665,7 +767,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
     private var running = false
 
     @MainActor func start(
-        _ display: Display, rect: CGRect, url: URL, audio: Bool, mic: Bool, exclude: CGWindowID?,
+        _ display: Display, rect: CGRect, url: URL, audio: Bool, mic: Bool, excluding windowIDs: Set<CGWindowID>,
         done: @escaping (Result<URL, Error>) -> Void
     ) async throws {
         self.url = url
@@ -689,12 +791,7 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
         options.outputFileType = .mp4
         options.videoCodecType = Preferences.value("videoCodec") == "hevc" ? .hevc : .h264
         let output = SCRecordingOutput(configuration: options, delegate: self)
-        var filter = display.filter
-        if let exclude, Preferences.value("ignoreApps").isEmpty {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            let controls = content.windows.filter { $0.windowID == exclude || $0.owningApplication?.ignored == true }
-            filter = SCContentFilter(display: display.source, excludingWindows: controls)
-        }
+        let filter = try await recordingFilter(for: display.source, excluding: windowIDs)
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         self.output = output
         self.stream = stream
@@ -702,6 +799,30 @@ final class Recorder: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
         try await stream.startCapture()
         running = true
         if stopping { stop() }
+    }
+
+    // Refresh on each segment. A newly ordered window can take a moment to appear
+    // in ScreenCaptureKit. Never start the stream with an unfiltered recording frame.
+    @MainActor private func recordingFilter(for display: SCDisplay, excluding ids: Set<CGWindowID>) async throws
+        -> SCContentFilter
+    {
+        for attempt in 0..<5 {
+            if attempt > 0 { try await Task.sleep(for: .milliseconds(60)) }
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            let ignored = content.applications.filter { $0.ignored }
+            // Exceptions invert the app rule. If SnowAir itself is excluded, its
+            // controls are already hidden and must not be added back as exceptions.
+            if ignored.contains(where: { $0.processID == ProcessInfo.processInfo.processIdentifier }) {
+                return SCContentFilter(display: display, excludingApplications: ignored, exceptingWindows: [])
+            }
+            let controls = content.windows.filter { ids.contains($0.windowID) }
+            if controls.count == ids.count {
+                return ignored.isEmpty
+                    ? SCContentFilter(display: display, excludingWindows: controls)
+                    : SCContentFilter(display: display, excludingApplications: ignored, exceptingWindows: controls)
+            }
+        }
+        throw Failure("未能从录制画面中排除选区边框和控制浮窗，请重新录制。")
     }
 
     @MainActor func stop() {

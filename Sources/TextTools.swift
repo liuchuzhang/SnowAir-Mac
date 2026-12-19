@@ -124,10 +124,17 @@ extension SnowAir {
     func recognize(_ image: CGImage) { showText("", image: image) }
     func showText(_ text: String, translate: Bool = false, image: CGImage? = nil) {
         let window = NSWindow(
-            contentRect: CGRect(x: 0, y: 0, width: 680, height: 540), styleMask: [.titled, .closable, .resizable],
+            contentRect: CGRect(x: 0, y: 0, width: translate ? 715 : 680, height: 560),
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered, defer: false)
         window.title = translate ? "轻雪 · 快捷翻译" : "轻雪 · 文字与条码识别"
-        window.contentView = NSHostingView(rootView: TextPanel(text: text, image: image, translate: translate))
+        window.level = translate ? .floating : .normal
+        window.contentView = NSHostingView(
+            rootView: TextPanel(
+                text: text, image: image, translate: translate,
+                setPin: { [weak window] enabled in
+                    window?.level = enabled ? .floating : .normal
+                }))
         window.center()
         present(window)
     }
@@ -143,6 +150,9 @@ struct TextPanel: View {
     @State var text: String
     let image: CGImage?
     let translate: Bool
+    var setPin: (Bool) -> Void = { _ in }
+    @State private var pinned = true
+    @State private var historyVisible = true
     @ObservedObject private var app = SnowAir.shared
     @State private var loading = false
     @State private var message = ""
@@ -159,26 +169,72 @@ struct TextPanel: View {
     @State private var copied = false
     @State private var correcting = false
     var value: String { result.isEmpty ? text : result }
-    var body: some View {
-        VStack(spacing: 12) {
+    private var quick: Bool { translate && image == nil }
+    func resetText() {
+        text = ""
+        result = ""
+        message = ""
+        replaced = nil
+    }
+    var historyPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Menu("翻译历史") {
+                Text("翻译历史").fontWeight(.semibold)
+                Spacer()
+                Button("清空") { app.translations.removeAll() }.buttonStyle(.plain).foregroundStyle(.secondary)
+            }
+            Button {
+                resetText()
+            } label: {
+                Label("新建翻译", systemImage: "plus").frame(maxWidth: .infinity).padding(10)
+                    .background(Color.muted, in: .rect(cornerRadius: 10))
+            }.buttonStyle(.plain).disabled(loading)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 9) {
                     ForEach(app.translations) { entry in
-                        Button(String(entry.original.prefix(40))) {
+                        Button {
                             text = entry.original
                             result = entry.result
+                            message = ""
                             replaced = nil
-                        }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(entry.original).lineLimit(2)
+                                Text(entry.result).lineLimit(2).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading).padding(8).contentShape(Rectangle())
+                        }.buttonStyle(.plain).disabled(loading)
+                        Divider()
                     }
-                    Divider()
-                    Button("清空历史") { app.translations.removeAll() }
-                }.frame(width: 108)
-                Button("新建") {
-                    text = ""
-                    result = ""
-                    message = ""
-                    replaced = nil
                 }
+            }
+        }.padding(14).frame(width: 192).background(Color.muted)
+    }
+    var body: some View {
+        HStack(spacing: 0) {
+            workspace
+            if historyVisible && translate {
+                Divider()
+                historyPanel
+            }
+        }.background(Color(nsColor: .windowBackgroundColor))
+    }
+    var workspace: some View {
+        VStack(spacing: 12) {
+            HStack {
+                if translate {
+                    Button {
+                        historyVisible.toggle()
+                    } label: {
+                        EditorIcon("翻译历史", symbol: "sidebar.right", side: 28, selected: historyVisible)
+                    }.buttonStyle(.plain)
+                    Button {
+                        pinned.toggle()
+                        setPin(pinned)
+                    } label: {
+                        EditorIcon("窗口置顶", .pin, side: 28, selected: pinned)
+                    }.buttonStyle(.plain)
+                }
+                Button("新建") { resetText() }.disabled(loading)
                 Spacer()
                 Button("查词典") {
                     var parts = URLComponents()
@@ -238,9 +294,14 @@ struct TextPanel: View {
                     loading || text.isEmpty
                 ).buttonStyle(.borderedProminent)
             }
-            HStack {
-                editor($text, placeholder: "输入或粘贴原文")
-                editor($result, placeholder: "译文")
+            if quick {
+                editor($result, placeholder: "输入文本开始翻译")
+                editor($text, placeholder: "输入或粘贴原文，⌘↩ 翻译").frame(height: 135)
+            } else {
+                HStack {
+                    editor($text, placeholder: "输入或粘贴原文")
+                    editor($result, placeholder: "译文")
+                }
             }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).lineLimit(3) }
             HStack {
@@ -253,7 +314,7 @@ struct TextPanel: View {
                     copied = true
                 }.disabled(result.isEmpty)
             }
-        }.padding(18).frame(minWidth: 565, minHeight: 410).tint(.pine)
+        }.padding(18).frame(minWidth: 475, minHeight: image == nil ? 430 : 515).tint(.pine)
             .onChange(of: result) { copied = false }
             .translationTask(config) { session in
                 let input = text
@@ -322,12 +383,9 @@ struct TextPanel: View {
         if config == selection { config?.invalidate() } else { config = selection }
     }
     func languageMenu(_ language: Binding<String>, auto: Bool) -> some View {
-        Picker("", selection: language) {
-            if auto { Text("自动检测").tag("auto") }
-            ForEach(languages, id: \.self) { id in
-                Text(Locale(identifier: "zh-Hans").localizedString(forIdentifier: id) ?? id).tag(id)
-            }
-        }.labelsHidden().frame(width: 150)
+        LanguageChooser(language: language, languages: languages, auto: auto) {
+            if !auto && !text.isEmpty && !loading && (translate || !result.isEmpty) { request(download: false) }
+        }.disabled(loading)
     }
     func editor(_ binding: Binding<String>, placeholder: String) -> some View {
         TextEditor(text: binding).font(.system(size: 15)).padding(9)
@@ -350,19 +408,56 @@ struct TextPanel: View {
     }
 }
 
+enum ClipOutput: String, CaseIterable {
+    case single = "单击连续"
+    case merged = "单击合并"
+    case double = "双击连续"
+    case doubleMerged = "双击合并"
+    var doubleClick: Bool { self == .double || self == .doubleMerged }
+    var merge: Bool { self == .merged || self == .doubleMerged }
+}
+
 enum Clip {
     case text(String)
     case image(CGImage)
     case files([URL])
+    case mixed(String, CGImage, imageFirst: Bool)
+
+    var picture: CGImage? {
+        switch self {
+        case .image(let image), .mixed(_, let image, _): return image
+        default: return nil
+        }
+    }
+    func parts(for mode: ClipOutput) -> [Clip] {
+        if case .mixed(let text, let image, let first) = self, !mode.merge {
+            return first ? [.image(image), .text(text)] : [.text(text), .image(image)]
+        }
+        return [self]
+    }
+    static func html(_ components: [Clip]) throws -> String {
+        let rows = try components.map { item -> String in
+            if case .image(let image) = item {
+                let data = try PictureType.png.encode(image)
+                return "<img src=\"data:image/png;base64,\(data.base64EncodedString())\">"
+            }
+            let escaped = item.title.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(
+                of: "<", with: "&lt;"
+            ).replacingOccurrences(of: ">", with: "&gt;")
+            return "<div style=\"white-space:pre-wrap\">" + escaped + "</div>"
+        }
+        return "<meta charset=\"utf-8\">" + rows.joined()
+    }
     var title: String {
         switch self {
-        case .text(let text): return text
+        case .text(let text), .mixed(let text, _, _): return text
         case .image(let image): return "图片 · \(image.width) × \(image.height)"
         case .files(let urls): return urls.map(\.lastPathComponent).joined(separator: "、")
         }
     }
     var size: Int {
         switch self {
+        case .mixed(let text, let image, _): return text.utf8.count + image.bytesPerRow * image.height
         case .image(let image): return image.bytesPerRow * image.height
         default: return title.utf8.count
         }
@@ -371,6 +466,11 @@ enum Clip {
         board.clearContents()
         switch self {
         case .text(let text): board.setString(text, forType: .string)
+        case .mixed(let text, let image, let first):
+            if let html = try? Clip.html(parts(for: .single)) { board.setString(html, forType: .html) }
+            if first, let png = try? PictureType.png.encode(image) { board.setData(png, forType: .png) }
+            board.setString(text, forType: .string)
+            if !first, let png = try? PictureType.png.encode(image) { board.setData(png, forType: .png) }
         case .image(let image): board.writeObjects([image.native])
         case .files(let urls): board.writeObjects(urls as [NSURL])
         }
@@ -387,14 +487,22 @@ enum Clip {
         {
             return .files(urls)
         }
-        if types.contains(.png) || types.contains(.tiff),
+        let text = board.string(forType: .string).flatMap { !$0.isEmpty && $0.utf8.count <= 1_000_000 ? $0 : nil }
+        if let i = types.firstIndex(where: { $0 == .png || $0 == .tiff }),
             let image = NSImage(pasteboard: board)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
         {
+            if let text {
+                let order = board.pasteboardItems ?? []
+                let firstImage = order.firstIndex { $0.types.contains(.png) || $0.types.contains(.tiff) }
+                let firstText = order.firstIndex { $0.types.contains(.string) }
+                let imageFirst =
+                    firstImage == firstText
+                    ? i < (types.firstIndex(of: .string) ?? types.endIndex) : (firstImage ?? .max) < (firstText ?? .max)
+                return .mixed(text, image, imageFirst: imageFirst)
+            }
             return .image(image)
         }
-        if let text = board.string(forType: .string), !text.isEmpty && text.utf8.count <= 1_000_000 {
-            return .text(text)
-        }
+        if let text { return .text(text) }
         return nil
     }
 }
@@ -444,5 +552,57 @@ private struct OCRCorrection: View {
                 } catch { errorMessage = error.localizedDescription }
             }.buttonStyle(.borderedProminent)
         }.padding(16).frame(width: 350)
+    }
+}
+
+private struct LanguageChooser: View {
+    @Binding var language: String
+    let languages: [String]
+    let auto: Bool
+    let changed: () -> Void
+    @State private var show = false
+    @State private var search = ""
+    func title(_ id: String) -> String {
+        id == "auto" ? "自动检测" : Locale(identifier: "zh-Hans").localizedString(forIdentifier: id) ?? id
+    }
+    var choices: [String] {
+        ((auto ? ["auto"] : []) + languages).filter {
+            search.isEmpty || title($0).localizedCaseInsensitiveContains(search)
+                || $0.localizedCaseInsensitiveContains(search)
+        }
+    }
+    var body: some View {
+        Button {
+            search = ""
+            show = true
+        } label: {
+            HStack {
+                Text(title(language)).lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.down").font(.caption2).foregroundStyle(.secondary)
+            }.padding(8).frame(width: 132).background(Color.muted, in: .rect(cornerRadius: 7))
+        }.buttonStyle(.plain).popover(isPresented: $show) {
+            VStack {
+                TextField("搜索语言或代码", text: $search).textFieldStyle(.roundedBorder)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(choices, id: \.self) { id in
+                            Button {
+                                show = false
+                                guard language != id else { return }
+                                language = id
+                                changed()
+                            } label: {
+                                HStack {
+                                    Text(title(id))
+                                    Spacer()
+                                    if language == id { Image(systemName: "checkmark").foregroundStyle(Color.pine) }
+                                }.padding(7).contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            }.padding(10).frame(width: 242, height: 295)
+        }
     }
 }

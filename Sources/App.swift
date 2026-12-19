@@ -418,7 +418,7 @@ final class SnowAir: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    func receive(_ image: CGImage, tool: Tool, brush: Brush? = nil) {
+    func receive(_ image: CGImage, tool: Tool, drawing: Drawing? = nil) {
         if prefs.bool(forKey: "rackAuto") { shelf.append(.image(image)) }
         remember(image)
         var file: URL?
@@ -438,7 +438,7 @@ final class SnowAir: NSObject, NSApplicationDelegate, ObservableObject {
                 }
                 if autoQuit { NSApp.terminate(nil) }
             } else {
-                edit(image, brush: brush)
+                if let drawing { edit(drawing) } else { edit(image) }
             }
         }
     }

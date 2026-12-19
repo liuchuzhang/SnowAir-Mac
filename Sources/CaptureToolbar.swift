@@ -35,6 +35,11 @@ enum SnowIcon: UInt16 {
     case cancel = 0xe624
     case confirm = 0xe616
     case undo = 0xe63f
+    case play = 0xe646
+    case pause = 0xe645
+    case speaker = 0xe644
+    case mic = 0xe63b
+    case mute = 0xe62a
 
     private static let font: CTFont? = {
         #if TESTING
@@ -107,11 +112,16 @@ extension Brush {
 enum ShotAction: Equatable {
     case annotate(Brush)
     case tool(Tool)
-    case save, cancel, copy
+    case save, cancel, copy, undo, startVideo, speaker, microphone, animation
     var label: String {
         switch self {
         case .annotate(let brush): return "标注 · " + brush.rawValue
         case .tool(let tool): return tool.info.title
+        case .undo: return "撤销标注  ⌘Z"
+        case .startVideo: return "开始录制  ↩"
+        case .speaker: return "录制系统声音"
+        case .microphone: return "录制麦克风"
+        case .animation: return "切换视频与动图"
         case .save: return "保存  ⌘S"
         case .cancel: return "取消  Esc"
         case .copy: return "复制到剪贴板  ⌘C"
@@ -127,6 +137,11 @@ enum ShotAction: Equatable {
         case .tool(.record): return .movie
         case .tool(.animate): return .gif
         case .tool(.mirror): return .mirror
+        case .undo: return .undo
+        case .startVideo: return .play
+        case .speaker: return .speaker
+        case .microphone: return .mic
+        case .animation: return .gif
         case .save: return .save
         case .cancel: return .cancel
         case .copy: return .confirm
@@ -143,6 +158,7 @@ enum ShotAction: Equatable {
 
 final class ShotButton: NSButton {
     let command: ShotAction
+    var selected = false { didSet { needsDisplay = true } }
     private var hovering = false { didSet { needsDisplay = true } }
     init(_ command: ShotAction, size: CGFloat, enabled: Bool) {
         self.command = command
@@ -176,15 +192,15 @@ final class ShotButton: NSButton {
     }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        if hovering || isHighlighted {
+        if isEnabled && (hovering || isHighlighted || selected) {
             NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.14 : 0.07).setFill()
             NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
         }
         let color: NSColor
         switch command {
         case .cancel: color = NSColor(srgbRed: 1, green: 0.22, blue: 0.235, alpha: 1)
-        case .copy: color = NSColor(srgbRed: 0.204, green: 0.78, blue: 0.35, alpha: 1)
-        default: color = .labelColor.withAlphaComponent(isEnabled ? 0.78 : 0.26)
+        case .copy, .startVideo: color = NSColor(srgbRed: 0.204, green: 0.78, blue: 0.35, alpha: 1)
+        default: color = selected && isEnabled ? .systemGreen : .labelColor.withAlphaComponent(isEnabled ? 0.78 : 0.26)
         }
         guard let context = NSGraphicsContext.current?.cgContext, let path = command.glyph.path else {
             image?.draw(in: bounds.insetBy(dx: 5, dy: 5))
@@ -208,23 +224,28 @@ final class CaptureToolbar: NSView {
     private var drag: CGPoint?
     private let perform: (ShotAction) -> Void
     var buttons: [ShotButton] { subviews.compactMap { $0 as? ShotButton } }
-    init(width: CGFloat, liveArea: Bool, perform: @escaping (ShotAction) -> Void) {
+    init(width: CGFloat, liveArea: Bool, recording: RecordingOptions? = nil, perform: @escaping (ShotAction) -> Void) {
         self.perform = perform
         let hidden = prefs.stringArray(forKey: "disabledTools") ?? []
         let brushes = Brush.ordered.filter {
             [.rect, .arrow, .pen, .text, .number, .mosaic, .eraser].contains($0) && !hidden.contains($0.rawValue)
         }
-        let groups: [[ShotAction]] = [
-            brushes.map(ShotAction.annotate),
-            [.tool(.pin), .tool(.ocr), .tool(.screenText), .tool(.scroll)],
-            [.tool(.record), .tool(.animate), .tool(.mirror)],
-            [.save, .cancel, .copy],
-        ].filter { !$0.isEmpty }
+        let groups: [[ShotAction]] =
+            recording != nil
+            ? [[.startVideo], [.speaker, .microphone], [.animation], [.cancel]]
+            : [
+                brushes.map(ShotAction.annotate) + (brushes.isEmpty ? [] : [.undo]),
+                [.tool(.pin), .tool(.ocr), .tool(.screenText), .tool(.scroll)],
+                [.tool(.record), .tool(.animate), .tool(.mirror)],
+                [.save, .cancel, .copy],
+            ].filter { !$0.isEmpty }
         let count = groups.flatMap { $0 }.count
         let side = min(
             CGFloat(max(30, min(44, prefs.integer(forKey: "toolbarSize") + 8))),
             floor((width - 48 - CGFloat(groups.count - 1) * 11) / CGFloat(count)))
         super.init(frame: .zero)
+        let theme = Preferences.value("toolbarTheme")
+        if theme != "auto" { appearance = NSAppearance(named: theme == "light" ? .aqua : .darkAqua) }
         var x: CGFloat = 29
         for (index, group) in groups.enumerated() {
             if index != 0 {
@@ -232,7 +253,7 @@ final class CaptureToolbar: NSView {
                 x += 11
             }
             for item in group {
-                let button = ShotButton(item, size: side, enabled: !item.needsLiveArea || liveArea)
+                let button = ShotButton(item, size: side, enabled: item != .undo && (!item.needsLiveArea || liveArea))
                 button.setFrameOrigin(CGPoint(x: x, y: 5))
                 button.target = self
                 button.action = #selector(activated(_:))
@@ -240,6 +261,7 @@ final class CaptureToolbar: NSView {
                 x += side
             }
         }
+        if let recording { configureRecording(recording) }
         setFrameSize(NSSize(width: x + 6, height: side + 10))
         addTrackingArea(
             NSTrackingArea(
@@ -252,6 +274,29 @@ final class CaptureToolbar: NSView {
         self.shadow = shadow
     }
     required init?(coder: NSCoder) { fatalError() }
+    func configureDrawing(_ brush: Brush?, liveArea: Bool) {
+        for button in buttons {
+            if case .annotate(let tool) = button.command { button.selected = tool == brush }
+            if button.command.needsLiveArea { button.isEnabled = liveArea && brush == nil }
+            if button.command == .undo { button.isEnabled = brush != nil }
+        }
+    }
+    func configureRecording(_ options: RecordingOptions) {
+        for button in buttons {
+            switch button.command {
+            case .animation:
+                button.selected = options.animated
+                button.toolTip = options.animated ? "当前为动图，点击切换到 MP4" : "当前为 MP4，点击切换到动图"
+            case .speaker, .microphone:
+                button.isEnabled = !options.animated
+                button.selected = button.command == .speaker ? options.audio : options.mic
+                button.toolTip =
+                    button.command.label + (options.animated ? " · 动图无声" : button.selected ? " · 已开启" : " · 已关闭")
+            default: continue
+            }
+            button.setAccessibilityLabel(button.toolTip)
+        }
+    }
     @objc private func activated(_ sender: ShotButton) { perform(sender.command) }
     func pointer(at point: CGPoint) -> NSCursor {
         if drag != nil { return .closedHand }
