@@ -59,6 +59,35 @@ struct RowSample {
     private var callback: ((Result<CGImage, Error>) -> Void)?
     private var worker: Task<Void, Never>?
     private var finishing = false
+    private var paused = false
+    private var automatic = false
+    private var stationary = 0
+    private lazy var pause = NSButton(title: "暂停", target: self, action: #selector(togglePause))
+    private lazy var auto = NSButton(title: "自动滚动", target: self, action: #selector(toggleAuto))
+    @objc func togglePause() {
+        paused.toggle()
+        pause.title = paused ? "继续" : "暂停"
+        if paused { label.stringValue = "已暂停 · 不要滚出选区" }
+    }
+    @objc private func toggleAuto() {
+        if !automatic && !AXIsProcessTrusted() {
+            showError("自动滚动需要辅助功能权限", "请手动滚动，或在系统设置中允许辅助功能后重试。")
+            return
+        }
+        automatic.toggle()
+        stationary = 0
+        auto.title = automatic ? "改为手动" : "自动滚动"
+    }
+    private func scrollDown() {
+        let rect = config.sourceRect.offsetBy(dx: source.frame.minX, dy: source.frame.minY)
+        guard
+            let event = CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -Int32(rect.height * 0.36),
+                wheel2: 0, wheel3: 0)
+        else { return }
+        event.location = CGPoint(x: rect.midX, y: rect.midY)
+        event.post(tap: .cghidEventTap)
+    }
 
     init(_ display: Display, rect: CGRect) {
         screen = display.screen
@@ -74,7 +103,7 @@ struct RowSample {
         self.callback = callback
         let cancel = NSButton(title: "取消", target: self, action: #selector(cancel))
         let finish = NSButton(title: "完成", target: self, action: #selector(finish))
-        let stack = NSStackView(views: [label, cancel, finish])
+        let stack = NSStackView(views: [label, auto, pause, cancel, finish])
         stack.edgeInsets = NSEdgeInsets(top: 10, left: 13, bottom: 10, right: 13)
         panel.styleMask = [.nonactivatingPanel, .titled, .fullSizeContentView]
         panel.titlebarAppearsTransparent = true
@@ -85,20 +114,32 @@ struct RowSample {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
         panel.contentView = stack
-        panel.setContentSize(NSSize(width: 420, height: 50))
-        panel.setFrameTopLeftPoint(CGPoint(x: screen.visibleFrame.midX - 210, y: screen.visibleFrame.maxY - 10))
+        panel.setContentSize(NSSize(width: 590, height: 50))
+        panel.setFrameTopLeftPoint(CGPoint(x: screen.visibleFrame.midX - 295, y: screen.visibleFrame.maxY - 10))
         panel.orderFrontRegardless()
         worker = Task {
             do {
                 // Resolve after ordering the panel in, including when SnowAir had no visible window before capture.
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 let controls = content.windows.filter { $0.windowID == CGWindowID(panel.windowNumber) }
-                let filter = SCContentFilter(display: source, excludingWindows: controls)
+                let excluded = content.applications.filter {
+                    $0.ignored || $0.processID == ProcessInfo.processInfo.processIdentifier
+                }
+                let filter =
+                    excluded.isEmpty
+                    ? SCContentFilter(display: source, excludingWindows: controls)
+                    : SCContentFilter(display: source, excludingApplications: excluded, exceptingWindows: [])
                 repeat {
+                    if paused {
+                        if finishing && !parts.isEmpty { break }
+                        try await Task.sleep(for: .milliseconds(250))
+                        continue
+                    }
                     let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
                     try Task.checkCancellation()
                     try append(image)
                     if finishing { break }
+                    if automatic && !paused { scrollDown() }
                     try await Task.sleep(for: .milliseconds(550))
                 } while true
                 end(.success(try Images.combine(parts)))
@@ -110,13 +151,25 @@ struct RowSample {
         let sample = try RowSample(image)
         if let previous {
             guard let shift = previous.shift(to: sample) else {
+                if automatic { toggleAuto() }
                 label.stringValue = "重叠不足，请向上回滚一点 · 已取 \(parts.count) 段"
                 return
             }
             guard shift > 0 else {
+                if automatic {
+                    stationary += 1
+                    if stationary >= 3 {
+                        toggleAuto()
+                        paused = true
+                        pause.title = "继续"
+                        label.stringValue = "已到底部或画面静止"
+                        return
+                    }
+                }
                 label.stringValue = "已取 \(parts.count) 段 · 向下滚动半屏后稍停"
                 return
             }
+            stationary = 0
             let height = parts.reduce(shift) { $0 + $1.height }
             if height > 60000 || height * image.width > 64_000_000 {
                 finishing = true
@@ -139,6 +192,7 @@ struct RowSample {
 
     @objc func finish() {
         finishing = true
+        if parts.isEmpty { paused = false }
         label.stringValue = "正在拼接…"
     }
     @objc private func cancel() {

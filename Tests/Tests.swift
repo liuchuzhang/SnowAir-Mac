@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import SwiftUI
 
 @main
@@ -26,7 +27,15 @@ enum Tests {
         check(data.count > 8000, name)
     }
 
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
+        if CommandLine.arguments.contains("--movie") {
+            try await movieTests()
+            return
+        }
+        try runTests()
+    }
+    @MainActor static func runTests() throws {
+        Preferences.register()
         let sample = pattern()
         let a = sample.cropping(to: CGRect(x: 0, y: 0, width: 360, height: 400))!
         let b = sample.cropping(to: CGRect(x: 0, y: 137, width: 360, height: 400))!
@@ -47,7 +56,23 @@ enum Tests {
             Display.pixels(
                 CGRect(x: 120, y: 40, width: 101, height: 93), in: CGSize(width: 1440, height: 900), width: 2880,
                 height: 1800) == CGRect(x: 240, y: 80, width: 202, height: 186), "Retina 坐标")
-        check(Set(Tool.allCases.map(\.info.code)).count == Tool.allCases.count, "快捷键唯一")
+        let defaults = Tool.allCases.filter { $0.defaultMapping.1 != "关闭" }
+        check(Set(defaults) == [.area, .record, .board, .clipboard, .translate], "默认只注册五个全局快捷键")
+        check(
+            Tool.area.defaultMapping == ("无", "F1") && Tool.record.defaultMapping == ("无", "F2")
+                && Tool.board.defaultMapping == ("无", "F3"), "F1 截图、F2 录屏、F3 白板")
+        check(Tool.clipboard.defaultMapping == ("⌥", "V") && Tool.translate.defaultMapping == ("⌥", "C"), "Option 快捷键")
+        check(
+            Tool.area.mapping(overrides: ["capture": "⌘⇧/A"]) == ("⌘⇧", "A")
+                && Tool.record.mapping(overrides: ["video": "无/关闭"]) == ("无", "关闭"), "保留已自定义和已关闭的快捷键")
+        check(Tool.area.mapping(overrides: ["ocr": "无/F1"]).1 == "关闭", "升级后让自定义绑定优先")
+        for (tool, key, modifier) in [
+            (Tool.area, kVK_F1, 0), (.record, kVK_F2, 0), (.board, kVK_F3, 0), (.clipboard, kVK_ANSI_V, optionKey),
+            (.translate, kVK_ANSI_C, optionKey),
+        ] {
+            let binding = Tool.binding(for: tool.defaultMapping)
+            check(binding?.0 == UInt32(key) && binding?.1 == UInt32(modifier), "全局键码和修饰键 · " + tool.info.title)
+        }
         let model = Drawing(a)
         model.marks = [
             Mark(brush: .cover, points: [CGPoint(x: 10, y: 12), CGPoint(x: 40, y: 48)], color: .red, width: 4)
@@ -56,7 +81,7 @@ enum Tests {
         let bitmap = NSBitmapImageRep(cgImage: result)
         let red = bitmap.colorAt(x: 20, y: 20)!.usingColorSpace(.deviceRGB)!
         check(red.redComponent > 0.95 && red.blueComponent < 0.1, "标注坐标及颜色")
-        model.marks.append(
+        model.add(
             Mark(brush: .crop, points: [CGPoint(x: 10, y: 10), CGPoint(x: 100, y: 130)], color: .red, width: 3))
         check(model.render()?.size == CGSize(width: 90, height: 120), "裁剪尺寸")
         model.undo()
@@ -67,14 +92,43 @@ enum Tests {
         for _ in 0..<24 { app.remember(pattern()) }
         check(app.history.count == 20, "历史条数上限")
         app.history.removeAll()
+        try featureTests(a, b)
         guard CommandLine.arguments.contains("--ui") else { return }
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
-        app.active = Set(Tool.allCases)
+        app.active = Set(Tool.allCases.filter { $0.binding != nil })
         app.permission = false
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 890, height: 600), styleMask: [.borderless], backing: .buffered,
             defer: false)
+        var invoked = [ShotAction]()
+        let toolbar = CaptureToolbar(width: 890, liveArea: true) { invoked.append($0) }
+        let limited = CaptureToolbar(width: 550, liveArea: false) { _ in }
+        check(
+            toolbar.buttons.allSatisfy {
+                $0.image != nil && $0.title.isEmpty && $0.toolTip != nil && $0.command.glyph.path != nil
+            }, "选区工具栏全部采用原版图标和悬停说明")
+        check(Brush.allCases.allSatisfy { $0.glyph.path != nil }, "标注图标资源完整")
+        check(
+            limited.frame.width <= 550 && limited.buttons.allSatisfy { $0.isEnabled != $0.command.needsLiveArea },
+            "窄屏与回溯限制")
+        check(
+            limited.buttons.allSatisfy { toolbarItem in
+                let p = CGPoint(x: toolbarItem.frame.midX, y: toolbarItem.frame.midY)
+                return limited.pointer(at: p) == (toolbarItem.isEnabled ? NSCursor.pointingHand : NSCursor.arrow)
+            }, "工具栏悬停手形与禁用箭头")
+        check(toolbar.buttons.suffix(3).map(\.command) == [.save, .cancel, .copy], "原版保存、取消、完成顺序")
+        for button in toolbar.buttons { button.performClick(nil) }
+        check(invoked == toolbar.buttons.map(\.command), "各图标独立响应点击")
+        let toolbarHost = NSView(frame: NSRect(x: 0, y: 0, width: 890, height: 600))
+        window.contentView = toolbarHost
+        toolbarHost.addSubview(toolbar)
+        toolbar.setFrameOrigin(NSPoint(x: 24, y: 28))
+        for (style, name) in [(NSAppearance.Name.aqua, "toolbar-light"), (.darkAqua, "toolbar-dark")] {
+            window.appearance = NSAppearance(named: style)
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
+            try snapshot(toolbar, name)
+        }
         let hub = NSHostingView(rootView: Hub(app: app))
         window.contentView = hub
         for (style, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
@@ -82,7 +136,7 @@ enum Tests {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.3))
             try snapshot(hub, name)
         }
-        for page in [Page.settings, .clipboard] {
+        for page in [Page.settings, .clipboard, .more, .history] {
             app.page = page
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
             try snapshot(hub, page.rawValue)
@@ -105,6 +159,10 @@ enum Tests {
         let annotated = white.render()!
         try NSBitmapImageRep(cgImage: annotated).representation(using: .png, properties: [:])!.write(
             to: URL(fileURLWithPath: ".build/export.png"))
+        let studio = NSHostingView(rootView: Studio(images: [a, b, annotated]))
+        window.contentView = studio
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.4))
+        try snapshot(studio, "studio")
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         Clip.text("SnowAir").write(to: board)
@@ -119,9 +177,7 @@ enum Tests {
         }
         let text = try Recognition.read(annotated)
         check(text.contains("2026"), "Vision 识别导出文字")
-        let qr = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data("SnowAir-macOS".utf8)])!
-        let output = qr.outputImage!.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
-        let code = CIContext().createCGImage(output, from: output.extent)!
+        let code = try Recognition.code("SnowAir-macOS")
         check(try Recognition.read(code).contains("SnowAir-macOS"), "二维码识别")
     }
 }

@@ -2,20 +2,41 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>app.snowair.mac</string>
-    <key>CFBundleName</key><string>SnowAir</string>
-    <key>CFBundleDisplayName</key><string>SnowAir 轻雪</string>
-    <key>CFBundleExecutable</key><string>SnowAir</string>
-    <key>CFBundleIconFile</key><string>SnowAir.icns</string>
-    <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
-    <key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
-    <key>LSMinimumSystemVersion</key><string>15.0</string>
-    <key>LSUIElement</key><true/>
-    <key>NSHighResolutionCapable</key><true/>
-    <key>NSScreenCaptureUsageDescription</key><string>轻雪需要访问屏幕，才能截取、识别或录制你选择的画面。</string>
-    <key>NSAudioCaptureUsageDescription</key><string>开启录制系统声音时，轻雪会把系统声音写入录像。</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh-Hans</string>
+	<key>CFBundleDisplayName</key>
+	<string>SnowAir 轻雪</string>
+	<key>CFBundleExecutable</key>
+	<string>SnowAir</string>
+	<key>CFBundleIconFile</key>
+	<string>SnowAir.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.snowair.mac</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh-Hans</string>
+	</array>
+	<key>CFBundleName</key>
+	<string>SnowAir</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.2.0</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>仅在你选择导入演示文稿时，轻雪通过 Keynote 将其转换成 PDF 页面。</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>开启录制系统声音时，轻雪会把系统声音写入录像。</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>仅在手动启用麦克风录制时，轻雪会把麦克风声音写入录像。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>轻雪需要访问屏幕，才能截取、识别或录制你选择的画面。</string>
 </dict>
 </plist>

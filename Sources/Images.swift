@@ -2,9 +2,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct Shot: Identifiable {
-    let id = UUID()
+    var id = UUID()
     let image: CGImage
-    let date = Date()
+    var date = Date()
+    var tag = ""
+    var favorite = false
 }
 
 extension CGImage {
@@ -12,16 +14,31 @@ extension CGImage {
     var native: NSImage { NSImage(cgImage: self, size: size) }
 }
 
+func fileStem(_ date: Date, pattern: String) -> String {
+    let format = DateFormatter()
+    format.locale = Locale(identifier: "en_US_POSIX")
+    format.dateFormat = String(pattern.prefix(96))
+    let name = format.string(from: date).replacingOccurrences(of: "/", with: "-").replacingOccurrences(
+        of: ":", with: ".")
+    return "SnowAir " + String(name.prefix(48))
+}
 @MainActor func outputURL(extension ext: String) throws -> URL {
     let folder = SnowAir.shared.folder
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    let format = DateFormatter()
-    format.locale = Locale(identifier: "en_US_POSIX")
-    format.dateFormat = "yyyy-MM-dd HH.mm.ss.SSS"
-    let name = "SnowAir " + format.string(from: Date())
-    return folder.appendingPathComponent(name).appendingPathExtension(ext)
+    let name = fileStem(Date(), pattern: Preferences.value("nameFormat"))
+    var i = 0
+    while true {
+        let url = folder.appendingPathComponent(name + (i == 0 ? "" : " (\(i))")).appendingPathExtension(ext)
+        if !FileManager.default.fileExists(atPath: url.path) { return url }
+        i += 1
+    }
 }
-
+@MainActor func writeImage(_ image: CGImage) throws -> URL {
+    let format = PictureType(rawValue: Preferences.value("imageType")) ?? .png
+    let url = try outputURL(extension: format.rawValue)
+    try format.encode(image, quality: prefs.double(forKey: "quality")).write(to: url, options: .withoutOverwriting)
+    return url
+}
 @MainActor func copyImage(_ image: CGImage) {
     NSPasteboard.general.clearContents()
     NSPasteboard.general.writeObjects([image.native])
@@ -29,15 +46,11 @@ extension CGImage {
 
 @MainActor @discardableResult func save(_ image: CGImage) -> Bool {
     do {
-        let url = try outputURL(extension: "png")
-        guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
-            throw Failure("PNG 编码失败。")
-        }
-        try data.write(to: url, options: [.atomic])
+        let url = try writeImage(image)
         NSWorkspace.shared.activateFileViewerSelecting([url])
         return true
     } catch {
-        alert("保存失败", error.localizedDescription)
+        showError("保存失败", error.localizedDescription)
         return false
     }
 }
@@ -80,47 +93,30 @@ enum Images {
 extension SnowAir {
     func importImages() {
         NSApp.activate()
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        panel.allowsMultipleSelection = true
-        panel.message = "选择一张图片进行标注，或多选图片拼接。"
-        guard panel.runModal() == .OK else { return }
         do {
-            var parts = [CGImage]()
-            for url in panel.urls.sorted(by: {
-                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
-            }) {
-                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                    let image = CGImageSourceCreateThumbnailAtIndex(
-                        src, 0,
-                        [
-                            kCGImageSourceCreateThumbnailFromImageAlways: true,
-                            kCGImageSourceCreateThumbnailWithTransform: true,
-                            kCGImageSourceThumbnailMaxPixelSize: 16_384,
-                        ] as CFDictionary)
-                else { throw Failure("无法读取 \(url.lastPathComponent)") }
-                parts.append(image)
-                guard parts.reduce(0, { $0 + $1.width * $1.height }) <= 64_000_000 else {
-                    throw Failure("图片像素总数超过 6400 万。")
-                }
-            }
-            if parts.count == 1 {
-                edit(parts[0])
-                return
-            }
-            let panel = NSAlert()
-            panel.messageText = "拼接 \(parts.count) 张图片"
-            panel.informativeText = "按文件名自然排序，保留原始比例。"
-            for title in ["纵向拼接", "横向拼接", "取消"] { panel.addButton(withTitle: title) }
-            let choice = panel.runModal()
-            guard choice != .alertThirdButtonReturn else { return }
-            edit(try Images.combine(parts, vertical: choice == .alertFirstButtonReturn))
-        } catch { alert("打开失败", error.localizedDescription) }
+            let pages = try Documents.choose()
+            if pages.count == 1 { edit(pages[0]) } else if !pages.isEmpty { studio(pages) }
+        } catch { showError("打开失败", error.localizedDescription) }
     }
 
-    func pin(_ image: CGImage) {
+    @discardableResult func pin(_ image: CGImage, source: Clip? = nil, mirror: Bool = false) -> PinView {
+        if !mirror {
+            if lastPins.first !== image {
+                pinDate = Date()
+                lastPins.insert(image, at: 0)
+                var size = 0
+                lastPins = Array(
+                    lastPins.prefix(10).prefix {
+                        size += $0.bytesPerRow * $0.height
+                        return size < 96_000_000 || lastPins.first === $0
+                    })
+            }
+            if prefs.bool(forKey: "autoPinOCR") { recognize(image) }
+        }
         let size = image.size
-        let scale = min(1, 580 / size.width, 480 / size.height)
+        let scale =
+            min(1, 580 / size.width, 480 / size.height) * CGFloat(max(25, min(200, prefs.integer(forKey: "pinScale"))))
+            / 100
         let rect = CGRect(x: 0, y: 0, width: max(60, size.width * scale), height: max(45, size.height * scale))
         let window = Overlay(contentRect: rect, styleMask: [.borderless, .resizable], backing: .buffered, defer: false)
         window.level = .floating
@@ -130,7 +126,9 @@ extension SnowAir {
         window.isOpaque = false
         window.hasShadow = true
         window.contentAspectRatio = size
-        window.contentView = PinView(image)
+        let pin = PinView(image, source: source)
+        window.contentView = pin
+        window.alphaValue = max(0.15, min(1, prefs.double(forKey: "pinOpacity")))
         window.center()
         let p = NSEvent.mouseLocation
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(p) }) {
@@ -141,48 +139,6 @@ extension SnowAir {
                     y: max(frame.minY, min(p.y - rect.height / 2, frame.maxY - rect.height))))
         }
         present(window, activate: false)
-    }
-}
-
-private final class PinView: NSView {
-    let image: CGImage
-    let preview: NSImage
-    init(_ image: CGImage) {
-        self.image = image
-        preview = image.native
-        super.init(frame: .zero)
-        toolTip = "拖动移动 · 滚轮缩放 · 右键更多 · 双击关闭"
-        menu = NSMenu()
-        for (n, name) in ["复制", "保存", "标注", "识别文字", "半透明 / 不透明", "关闭贴图"].enumerated() {
-            let item = menu!.addItem(withTitle: name, action: #selector(action(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = n
-        }
-    }
-    required init?(coder: NSCoder) { fatalError() }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func draw(_ dirtyRect: NSRect) { preview.draw(in: bounds) }
-    override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 { window?.close() } else { window?.performDrag(with: event) }
-    }
-    override func scrollWheel(with event: NSEvent) {
-        guard let window else { return }
-        let f = window.frame
-        let factor = event.scrollingDeltaY > 0 ? 1.07 : 0.935
-        let w = f.width * factor
-        let h = f.height * factor
-        if max(w, h) >= 60 && max(w, h) < 5000 {
-            window.setFrame(CGRect(x: f.midX - w / 2, y: f.midY - h / 2, width: w, height: h), display: true)
-        }
-    }
-    @objc func action(_ item: NSMenuItem) {
-        switch item.tag {
-        case 0: copyImage(image)
-        case 1: save(image)
-        case 2: SnowAir.shared.edit(image)
-        case 3: SnowAir.shared.recognize(image)
-        case 4: window?.alphaValue = window?.alphaValue == 1 ? 0.5 : 1
-        default: window?.close()
-        }
+        return pin
     }
 }

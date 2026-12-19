@@ -9,9 +9,10 @@ struct Hub: View {
     @ObservedObject var app: SnowAir
     @Environment(\.colorScheme) var scheme
     private var dark: Bool { scheme == .dark }
-    private static let version = Bundle.main.object(forInfoDictionaryKey: "SnowAirDisplayVersion") as? String
+    private static let version =
+        Bundle.main.object(forInfoDictionaryKey: "SnowAirDisplayVersion") as? String
         ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        ?? "dev"
+        ?? "0.2.0"
 
     var body: some View {
         HStack(spacing: 0) {
@@ -26,7 +27,7 @@ struct Hub: View {
                 ForEach(Page.allCases, id: \.self) { page in
                     let on = page == app.page
                     Button {
-                        app.page = page
+                        app.show(page)
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: page.icon).font(.system(size: 15)).frame(width: 20)
@@ -38,7 +39,7 @@ struct Hub: View {
                         .padding(.horizontal, 12).frame(height: 39)
                         .background(on ? Color.pine.opacity(0.12) : .clear, in: .rect(cornerRadius: 9))
                         .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.plain).background(HandPointer())
                 }
                 Spacer()
                 Button {
@@ -49,7 +50,7 @@ struct Hub: View {
                         systemImage: app.permission ? "checkmark.shield" : "lock.shield"
                     )
                     .foregroundStyle(app.permission ? Color.secondary : Color.orange)
-                }.buttonStyle(.plain).font(.system(size: 12)).padding(.leading, 10)
+                }.buttonStyle(.plain).background(HandPointer()).font(.system(size: 12)).padding(.leading, 10)
                 Divider().padding(.vertical, 10)
                 HStack {
                     Text("v\(Self.version)").font(.caption.monospacedDigit()).lineLimit(1)
@@ -59,7 +60,7 @@ struct Hub: View {
                     } label: {
                         Image(systemName: "power")
                     }
-                    .buttonStyle(.plain).help("退出轻雪")
+                    .buttonStyle(.plain).background(HandPointer()).help("退出轻雪")
                 }.foregroundStyle(.secondary).padding(.horizontal, 10)
             }
             .padding(.horizontal, 16).padding(.top, 58).padding(.bottom, 23)
@@ -71,26 +72,32 @@ struct Hub: View {
                     Spacer()
                     if app.page == .home {
                         Button {
-                            app.page = .settings
+                            app.keySettings = true
+                            app.show(.settings)
                         } label: {
                             Label("快捷键", systemImage: "keyboard").foregroundStyle(.secondary)
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.plain).background(HandPointer())
                     }
-                    if app.page == .history && !app.history.isEmpty {
-                        Button("清空历史", role: .destructive) { app.history.removeAll() }
-                    }
+
                 }
                 switch app.page {
                 case .home:
                     banner
                     Text("更多工具").font(.system(size: 15, weight: .semibold)).padding(.top, 3)
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 13), count: 3), spacing: 13) {
-                        ForEach(Tool.allCases.dropFirst().dropLast()) { tool in
+                        ForEach(Tool.allCases.filter { $0.primary && $0 != .area && $0 != .clipboard }) { tool in
                             ToolCard(tool: tool, app: app)
                         }
                     }
-                case .history: history
-                case .settings: settings
+                case .more, .studio, .rack:
+                    ScrollView {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), spacing: 12)
+                        {
+                            ForEach(Tool.allCases.filter { !$0.primary }) { tool in ToolCard(tool: tool, app: app) }
+                        }.padding(2)
+                    }
+                case .history: LibraryView(app: app)
+                case .settings: OptionsView(app: app, version: Self.version)
                 case .clipboard: ClipList(store: app.clipboard)
                 }
             }
@@ -106,7 +113,7 @@ struct Hub: View {
             Landscape()
             VStack(alignment: .leading, spacing: 14) {
                 Text("区域截图").font(.system(size: 23, weight: .semibold))
-                Text("拖动选择区域，松开后\(app.autoCopy ? "自动复制" : "开始标注")")
+                Text("拖动选择区域，松开后\(app.autoCopy ? "自动复制" : "选择标注或复制")")
                     .font(.system(size: 13)).foregroundStyle(.secondary)
                 Button {
                     app.run(.area)
@@ -116,90 +123,14 @@ struct Hub: View {
                         Text("开始截图").fontWeight(.semibold)
                         if app.active.contains(.area) { Text(Tool.area.shortcut).opacity(0.86) }
                     }.padding(.horizontal, 16).frame(height: 36)
-                }.buttonStyle(.plain).foregroundStyle(.white).background(Color.pine, in: .rect(cornerRadius: 9))
-                    .keyboardShortcut(.return, modifiers: []).padding(.top, 4)
+                }.buttonStyle(.plain).background(HandPointer()).foregroundStyle(.white).background(
+                    Color.pine, in: .rect(cornerRadius: 9)
+                )
+                .keyboardShortcut(.return, modifiers: []).padding(.top, 4)
             }.padding(.leading, 27)
         }.frame(height: 168).clipShape(.rect(cornerRadius: 17))
     }
 
-    @ViewBuilder private var history: some View {
-        if app.history.isEmpty {
-            ContentUnavailableView(
-                "还没有截图", systemImage: "photo.on.rectangle", description: Text("本次运行的截图会显示在这里，退出后自动清空。"))
-        } else {
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 12)], spacing: 12) {
-                    ForEach(app.history) { shot in
-                        VStack {
-                            Button {
-                                app.edit(shot.image)
-                            } label: {
-                                Image(decorative: shot.image, scale: 1).resizable().scaledToFit()
-                                    .frame(maxWidth: .infinity).frame(height: 104).background(Color.muted)
-                            }.buttonStyle(.plain).help("打开标注")
-                            HStack {
-                                Text(shot.date, style: .time).font(.caption).foregroundStyle(.secondary)
-                                Spacer()
-                                Button {
-                                    copyImage(shot.image)
-                                } label: {
-                                    Image(systemName: "doc.on.doc")
-                                }.help("复制")
-                                Button {
-                                    app.pin(shot.image)
-                                } label: {
-                                    Image(systemName: "pin")
-                                }.help("贴图")
-                                Button {
-                                    app.history.removeAll { $0.id == shot.id }
-                                } label: {
-                                    Image(systemName: "trash")
-                                }.help("删除")
-                            }.buttonStyle(.borderless).padding(6)
-                        }.clipShape(.rect(cornerRadius: 8)).overlay(
-                            RoundedRectangle(cornerRadius: 8).stroke(.quaternary))
-                    }
-                }.padding(1)
-            }
-        }
-    }
-
-    private var settings: some View {
-        Form {
-            Section("通用") {
-                Picker("外观", selection: $app.theme) {
-                    Text("跟随系统").tag(0)
-                    Text("浅色").tag(1)
-                    Text("深色").tag(2)
-                }.pickerStyle(.segmented).frame(maxWidth: 400)
-                Toggle("截图后直接复制，跳过标注", isOn: $app.autoCopy)
-                Toggle("录屏时包含系统声音", isOn: $app.audio)
-                HStack {
-                    Text("保存位置")
-                    Spacer()
-                    Text(app.folder.path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                    Button("更改…") { app.chooseFolder() }
-                }
-            }
-            Section {
-                Toggle("启用全局快捷键", isOn: $app.shortcuts)
-                ForEach(Tool.allCases) { tool in
-                    LabeledContent(tool.info.title) {
-                        if app.shortcuts && !app.active.contains(tool) { Text("已被占用").foregroundStyle(.orange) }
-                        Text(tool.shortcut).monospaced()
-                    }
-                }
-            } header: {
-                Text("快捷键")
-            } footer: {
-                Text("⌃ 表示 Control，⌥ 表示 Option。录屏和长截图可再次按对应快捷键结束。")
-            }
-            Section("关于") {
-                Text("SnowAir 轻雪 · macOS \(Self.version)\n基于 CM-idea 的 SnowAir Lite 独立移植 · Apache 2.0")
-                Link("原项目", destination: URL(string: "https://github.com/CM-idea/SnowAir")!)
-            }
-        }.formStyle(.grouped).scrollContentBackground(.hidden)
-    }
 }
 
 private struct ToolCard: View {
@@ -209,11 +140,11 @@ private struct ToolCard: View {
     @Environment(\.colorScheme) var scheme
     var color: Color {
         switch tool {
-        case .full, .translate: return .blue
-        case .window, .board: return .purple
-        case .record: return .red
-        case .pin: return .orange
-        case .edit: return .pink
+        case .full, .translate, .again, .mirror, .filePin, .folder: return .blue
+        case .window, .board, .ink, .screenText, .studio: return .purple
+        case .record, .animate: return .red
+        case .pin, .quick, .restore, .rack, .pause, .delay: return .orange
+        case .edit, .color: return .pink
         default: return .pine
         }
     }
@@ -243,7 +174,7 @@ private struct ToolCard: View {
                 RoundedRectangle(cornerRadius: 13).stroke(hover ? color.opacity(0.8) : Color.primary.opacity(0.09))
             )
             .contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { hover = $0 }
+        }.buttonStyle(.plain).background(HandPointer()).onHover { hover = $0 }
     }
 }
 

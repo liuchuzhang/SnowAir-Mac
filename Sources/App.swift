@@ -4,32 +4,59 @@ import SwiftUI
 enum Tool: Int, CaseIterable, Identifiable {
     case area, full, window, scroll, record, pin, board, ocr, translate, edit, clipboard
     var id: Int { rawValue }
-    var info: (title: String, icon: String, key: String, code: Int, entry: String) {
+    case again, delay, front, color, animate, pause, ink, mirror, screenText, quick, filePin, toggle, restore, studio,
+        rack, collect, folder, trail, options, windowMirror
+    var info: (title: String, icon: String, entry: String) {
         switch self {
-        case .area: return ("区域截图", "viewfinder", "A", kVK_ANSI_A, "capture")
-        case .full: return ("全屏截图", "macwindow", "F", kVK_ANSI_F, "full")
-        case .window: return ("窗口截图", "macwindow.on.rectangle", "W", kVK_ANSI_W, "window")
-        case .scroll: return ("滚动长截图", "arrow.up.and.down.square", "L", kVK_ANSI_L, "long")
-        case .record: return ("屏幕录制", "record.circle", "R", kVK_ANSI_R, "video")
-        case .pin: return ("置顶贴图", "pin", "P", kVK_ANSI_P, "pin")
-        case .board: return ("演示白板", "scribble.variable", "B", kVK_ANSI_B, "demo")
-        case .ocr: return ("识别文字", "text.viewfinder", "O", kVK_ANSI_O, "ocr")
-        case .translate: return ("快捷翻译", "character.bubble", "T", kVK_ANSI_T, "translate")
-        case .edit: return ("图片编辑", "photo.on.rectangle.angled", "E", kVK_ANSI_E, "edit")
-        case .clipboard: return ("剪贴板", "clipboard", "V", kVK_ANSI_V, "clipboard")
+        case .area: return ("区域截图", "viewfinder", "capture")
+        case .full: return ("全屏截图", "macwindow", "full")
+        case .window: return ("窗口截图", "macwindow.on.rectangle", "window")
+        case .scroll: return ("滚动长截图", "arrow.up.and.down.square", "long")
+        case .record: return ("屏幕录制", "record.circle", "video")
+        case .pin: return ("置顶贴图", "pin", "pin")
+        case .board: return ("演示白板", "scribble.variable", "demo")
+        case .ocr: return ("识别文字", "text.viewfinder", "ocr")
+        case .translate: return ("快捷翻译", "character.bubble", "translate")
+        case .edit: return ("图片编辑", "photo.on.rectangle.angled", "edit")
+        case .clipboard: return ("剪贴板", "clipboard", "clipboard")
+        case .again: return ("重复截图", "repeat", "repeat")
+        case .delay: return ("延时截图", "timer", "delay")
+        case .front: return ("焦点窗口", "macwindow.badge.plus", "focus")
+        case .color: return ("屏幕取色", "eyedropper", "color")
+        case .animate: return ("动图录制", "photo.stack", "gif")
+        case .pause: return ("暂停或继续", "pause.circle", "pause")
+        case .ink: return ("屏幕标注", "pencil.and.outline", "ink")
+        case .windowMirror: return ("窗口镜像", "macwindow.on.rectangle", "window-mirror")
+        case .mirror: return ("屏幕镜像", "rectangle.on.rectangle", "mirror")
+        case .screenText: return ("划区翻译", "character.bubble.fill", "screen-translate")
+        case .quick: return ("快速贴屏", "pin.square", "quick")
+        case .filePin: return ("文件贴屏", "doc.badge.plus", "file")
+        case .toggle: return ("显示或隐藏贴图", "eye.slash", "toggle")
+        case .restore: return ("恢复贴图", "arrow.counterclockwise", "restore")
+        case .studio: return ("拼图与文档", "square.grid.3x3", "studio")
+        case .rack: return ("轻雪晾衣架", "tray.2", "rack")
+        case .collect: return ("快速上绳", "tray.and.arrow.down", "collect")
+        case .folder: return ("打开保存目录", "folder", "folder")
+        case .trail: return ("历史记录", "clock.arrow.circlepath", "history")
+        case .options: return ("偏好设置", "gearshape", "settings")
         }
     }
-    var shortcut: String { "⌃⌥" + info.key }
 }
 
 enum Page: String, CaseIterable {
     case home = "工具箱"
+    case more = "扩展工具"
+    case studio = "拼图与文档"
+    case rack = "轻雪晾衣架"
     case history = "截图历史"
     case clipboard = "剪贴板"
     case settings = "偏好设置"
     var icon: String {
         switch self {
         case .home: return "square.grid.2x2"
+        case .more: return "square.grid.3x3"
+        case .studio: return "rectangle.split.3x1"
+        case .rack: return "tray.2"
         case .history: return "clock.arrow.circlepath"
         case .clipboard: return "clipboard"
         case .settings: return "slider.horizontal.3"
@@ -66,10 +93,11 @@ final class HotKeys {
         var active = Set<Tool>()
         if enabled {
             for tool in Tool.allCases {
+                guard let (key, modifiers) = tool.binding else { continue }
                 var ref: EventHotKeyRef?
                 let id = EventHotKeyID(signature: 0x534E_4152, id: UInt32(tool.id))
                 if RegisterEventHotKey(
-                    UInt32(tool.info.code), UInt32(controlKey | optionKey),
+                    key, modifiers,
                     id, GetApplicationEventTarget(), 0, &ref) == noErr, let ref
                 {
                     refs.append(ref)
@@ -87,13 +115,28 @@ final class SnowAir: NSObject, NSApplicationDelegate, ObservableObject {
     private var status: NSStatusItem!
     private lazy var keys = HotKeys()
     private var center: NSWindow?
-    private var windows = [ObjectIdentifier: NSWindow]()
+    var windows = [ObjectIdentifier: NSWindow]()
+    private var statusMenu = NSMenu()
+    var keySettings = false
+    let shelf = Shelf()
+    let gestures = GestureMonitor()
+    let archive = Archive()
+    var autoQuit = false
+    var pinDate = Date()
+    @Published var lastPins = [CGImage]() { didSet { archive.changed(self) } }
     let clipboard = ClipStore()
     let capture = Capture()
+    @Published var translations = [TranslationEntry]()
     @Published var page = Page.home
-    @Published var history = [Shot]()
+    @Published var history = [Shot]() {
+        didSet {
+            capture.trail.prune(Set(history.map(\.id)))
+            archive.changed(self)
+        }
+    }
     @Published var active = Set<Tool>()
     @Published var permission = false
+    var recordingLabel = "录制中"
     @Published var recording = false
     @Published var scrolling = false
     @Published var folder =
@@ -119,16 +162,29 @@ final class SnowAir: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Preferences.register()
+        if CommandLine.arguments.contains("--reset") {
+            try? Preferences.apply(Preferences.defaults)
+            theme = 0
+            autoCopy = false
+            audio = false
+            prefs.removeObject(forKey: "keysOff")
+        }
+        autoQuit = CommandLine.arguments.contains("--auto-quit=true")
         applyTheme()
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         installEditMenu()
+        if CommandLine.arguments.contains("--reset") { shortcuts = true }
         refreshKeys()
+        gestures.start()
+        shelf.configureHover()
+        archive.restore(self)
         clipboard.startIfEnabled()
         permission = CGPreflightScreenCaptureAccess()
         let entry = CommandLine.arguments.first { $0.hasPrefix("--enter=") }
         if let tool = Tool.allCases.first(where: { "--enter=" + $0.info.entry == entry }) {
             run(tool)
-        } else if entry != "--enter=tray" {
+        } else if entry != "--enter=tray" && !prefs.bool(forKey: "idle") {
             show(.home)
         }
     }
@@ -138,13 +194,15 @@ final class SnowAir: NSObject, NSApplicationDelegate, ObservableObject {
         return true
     }
 
+    func applicationWillTerminate(_ notification: Notification) { archive.flush(self) }
+
     func applicationDidBecomeActive(_ notification: Notification) {
         permission = CGPreflightScreenCaptureAccess()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if recording {
-            alert("正在录制屏幕", "请先从菜单栏停止录制，等视频保存后再退出。")
+            showError("正在录制屏幕", "请先从菜单栏停止录制，等视频保存后再退出。")
             return .terminateCancel
         }
         return .terminateNow
@@ -181,29 +239,51 @@ final class SnowAir: NSObject, NSApplicationDelegate, ObservableObject {
         let image =
             recording ? NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "停止录制") : snowLogo()
         image?.size = NSSize(width: 18, height: 18)
-        image?.isTemplate = !recording
+        image?.isTemplate = !recording && Preferences.value("trayTint") != "green"
         status.button?.image = image
         status.button?.contentTintColor = recording ? .systemRed : nil
-        status.button?.title = recording ? " 录制中" : scrolling ? " 长截图" : ""
+        status.button?.title = recording ? " " + recordingLabel : scrolling ? " 长截图" : ""
         status.button?.toolTip = "SnowAir 轻雪"
         menu.addItem(withTitle: "打开轻雪", action: #selector(openHome), keyEquivalent: "").target = self
         menu.addItem(.separator())
+        if recording && recordingLabel != "正在导出" {
+            menu.addItem(withTitle: "取消录制…", action: #selector(cancelMovie), keyEquivalent: "").target = self
+        }
+        let more = NSMenu()
         for tool in Tool.allCases {
             let name = tool == .record && recording ? "停止录制" : tool == .scroll && scrolling ? "完成长截图" : tool.info.title
-            let item = menu.addItem(
-                withTitle: name, action: #selector(choose(_:)),
-                keyEquivalent: active.contains(tool) ? tool.info.key.lowercased() : "")
-            item.keyEquivalentModifierMask = [.control, .option]
+            let parent = tool.primary || (tool == .pause && recording) ? menu : more
+            let item = parent.addItem(
+                withTitle: name + (active.contains(tool) ? "    " + tool.shortcut : ""), action: #selector(choose(_:)),
+                keyEquivalent: "")
             item.target = self
             item.tag = tool.id
             item.image = NSImage(systemSymbolName: tool.info.icon, accessibilityDescription: name)
             if [.scroll, .board].contains(tool) { menu.addItem(.separator()) }
         }
         menu.addItem(.separator())
+        menu.addItem(withTitle: "扩展工具", action: nil, keyEquivalent: "").submenu = more
         menu.addItem(withTitle: "截图历史", action: #selector(openHistory), keyEquivalent: "").target = self
         menu.addItem(withTitle: "偏好设置…", action: #selector(openSettings), keyEquivalent: ",").target = self
         menu.addItem(withTitle: "退出轻雪", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        status.menu = menu
+        statusMenu = menu
+        status.button?.target = self
+        status.button?.action = #selector(statusClick)
+        status.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+    }
+    @objc func statusClick() {
+        guard let button = status.button else { return }
+        if NSApp.currentEvent?.type == .leftMouseUp && !recording && !scrolling {
+            if Preferences.value("trayClick") == "area" {
+                run(.area)
+                return
+            }
+            if Preferences.value("trayClick") == "home" {
+                show(.home)
+                return
+            }
+        }
+        statusMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY), in: button)
     }
 
     @objc private func openHome() { show(.home) }
@@ -214,6 +294,14 @@ final class SnowAir: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func show(_ target: Page) {
+        if target == .studio {
+            studio()
+            return
+        }
+        if target == .rack {
+            shelf.toggle()
+            return
+        }
         page = target
         if center == nil {
             let window = NSWindow(
@@ -250,12 +338,45 @@ final class SnowAir: NSObject, NSApplicationDelegate, ObservableObject {
     @objc private func closed(_ note: Notification) {
         guard let window = note.object as? NSWindow else { return }
         NotificationCenter.default.removeObserver(self, name: note.name, object: window)
+        (window.contentView as? PinView)?.closeEffects()
         windows.removeValue(forKey: ObjectIdentifier(window))
     }
 
     func run(_ tool: Tool) {
         switch tool {
-        case .clipboard: show(.clipboard)
+        case .clipboard:
+            if prefs.bool(forKey: "clipboardPopup") { clipboard.togglePanel() } else { show(.clipboard) }
+        case .rack: shelf.toggle()
+        case .studio: studio()
+        case .collect:
+            if let clip = Clip.read(.general) {
+                shelf.append(clip)
+                shelf.show()
+            } else {
+                NSSound.beep()
+            }
+        case .filePin: pinFiles()
+        case .quick:
+            guard let clip = Clip.read(.general) else {
+                showError("快速贴屏", "请先复制图片、文字或文件。")
+                return
+            }
+            pinClip(clip)
+        case .toggle: togglePins()
+        case .restore: restorePins()
+        case .options: show(.settings)
+        case .trail: show(.history)
+        case .ink: InkController.shared.toggle()
+        case .color: sampleColor()
+        case .folder:
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                NSWorkspace.shared.open(folder)
+            } catch { showError("无法打开目录", error.localizedDescription) }
+        case .pause: capture.togglePause()
+        case .animate where recording: capture.stopRecording()
+        case .animate where Preferences.value("animationType") == "webp" && Movie.ffmpeg == nil:
+            showError("无法录制 WebP", "请先安装 Homebrew FFmpeg，或在偏好设置中选择 GIF 或 APNG。")
         case .board: openBoard()
         case .edit: importImages()
         case .translate: showText(NSPasteboard.general.string(forType: .string) ?? "", translate: true)
@@ -297,22 +418,38 @@ final class SnowAir: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    func receive(_ image: CGImage, tool: Tool) {
+    func receive(_ image: CGImage, tool: Tool, brush: Brush? = nil) {
+        if prefs.bool(forKey: "rackAuto") { shelf.append(.image(image)) }
         remember(image)
+        var file: URL?
+        if prefs.bool(forKey: "autoSave") || (autoCopy && prefs.bool(forKey: "autoFile")) {
+            do { file = try writeImage(image) } catch { showError("自动保存失败", error.localizedDescription) }
+        }
         switch tool {
+        case .screenText: showText("", translate: true, image: image)
         case .ocr: recognize(image)
         case .pin: pin(image)
         default:
-            if autoCopy { copyImage(image) } else { edit(image) }
+            if autoCopy || autoQuit {
+                if let file, prefs.bool(forKey: "autoFile") {
+                    Clip.files([file]).write(to: .general)
+                } else {
+                    copyImage(image)
+                }
+                if autoQuit { NSApp.terminate(nil) }
+            } else {
+                edit(image, brush: brush)
+            }
         }
     }
 
     func remember(_ image: CGImage) {
+        if prefs.object(forKey: "shotLimit") != nil && prefs.integer(forKey: "shotLimit") == 0 { return }
         if history.first?.image === image { return }
         history.insert(Shot(image: image), at: 0)
         var bytes = 0
         history = Array(
-            history.prefix(20).prefix {
+            history.prefix(max(1, prefs.object(forKey: "shotLimit") as? Int ?? 20)).prefix {
                 bytes += $0.image.bytesPerRow * $0.image.height
                 return bytes <= 180_000_000 || $0.id == history.first?.id
             })
@@ -337,7 +474,7 @@ func snowLogo() -> NSImage? {
     return NSImage(contentsOf: url)
 }
 
-@MainActor func alert(_ title: String, _ message: String) {
+@MainActor func showError(_ title: String, _ message: String) {
     let panel = NSAlert()
     panel.messageText = title
     panel.informativeText = message

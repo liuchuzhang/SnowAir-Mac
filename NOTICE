@@ -61,3 +61,7 @@ SnowAir for macOS
 Independent Swift implementation based on the SnowAir Lite feature set (e90bfe7).
 Resources/SnowAir.svg is the original snowair-tray.svg. The macOS app icon
 adds a background and padding. The Windows components listed above are not bundled.
+Native/PptxWriter.cpp and .h are adapted from the SnowAir Lite PPTX exporter
+(CM-idea, e90bfe7) with a macOS bridge and UTF-8 paths, under Apache 2.0.
+Resources/SnowAirIcons.ttf is the original toolbar icon font from
+CM-idea/SnowAir (Native/Src/Res, e90bfe7).

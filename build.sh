@@ -9,13 +9,19 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 mkdir -p .build/modules .build/SnowAir.iconset dist
 flags=(-sdk "$sdk" -swift-version 5 -module-cache-path "$PWD/.build/modules")
 host=$(uname -m)
-case "${1:-release}" in
+bridge=(-import-objc-header Native/Bridge.h)
+mode="${1:-release}"
+build_deck() {
+    xcrun clang++ -target "$1-apple-macos15.0" -isysroot "$sdk" -std=c++17 -O2 -c Native/PptxWriter.cpp -o ".build/deck-$mode-$1.o"
+}
+case "$mode" in
     test)
-        xcrun swiftc "${flags[@]}" -target "$host-apple-macos15.0" -D TESTING Sources/*.swift Tests/*.swift -o .build/tests
+        build_deck "$host"
+        xcrun swiftc "${flags[@]}" "${bridge[@]}" -target "$host-apple-macos15.0" -whole-module-optimization -D TESTING Sources/*.swift Tests/*.swift ".build/deck-$mode-$host.o" -lc++ -o .build/tests
         .build/tests
         exit ;;
     check)
-        xcrun swiftc "${flags[@]}" -target "$host-apple-macos15.0" -typecheck Sources/*.swift
+        xcrun swiftc "${flags[@]}" "${bridge[@]}" -target "$host-apple-macos15.0" -typecheck -whole-module-optimization Sources/*.swift
         exit ;;
     release) archs=(x86_64 arm64) ;;
     debug) archs=("$host") ;;
@@ -24,7 +30,8 @@ esac
 bins=()
 for arch in "${archs[@]}"; do
     echo "Building SnowAir ($arch)"
-    xcrun swiftc "${flags[@]}" -target "$arch-apple-macos15.0" -O -whole-module-optimization Sources/*.swift -o ".build/SnowAir-$arch"
+    build_deck "$arch"
+    xcrun swiftc "${flags[@]}" "${bridge[@]}" -target "$arch-apple-macos15.0" -O -whole-module-optimization Sources/*.swift ".build/deck-$mode-$arch.o" -lc++ -o ".build/SnowAir-$arch"
     bins+=(".build/SnowAir-$arch")
 done
 app=dist/SnowAir.app
@@ -37,7 +44,7 @@ if [[ -n "${SNOWAIR_VERSION:-}" ]]; then
     plutil -insert SnowAirDisplayVersion -string "$SNOWAIR_VERSION" "$plist"
     plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$plist"
 fi
-cp Resources/SnowAir.svg LICENSE NOTICE "$app/Contents/Resources/"
+cp Resources/SnowAir.svg Resources/SnowAirIcons.ttf LICENSE NOTICE "$app/Contents/Resources/"
 icon="$app/Contents/Resources/SnowAir.icns"
 if [[ ! -s "$icon" || Resources/SnowAir.svg -nt "$icon" || Scripts/Icon.swift -nt "$icon" ]]; then
     xcrun swiftc "${flags[@]}" -target "$host-apple-macos15.0" Scripts/Icon.swift -o .build/icon
