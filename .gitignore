@@ -1,0 +1,17 @@
+# Swift build and release artifacts
+.build/
+dist/
+/build/
+*.dSYM/
+*.dSYM.zip
+
+# Xcode local state and test results
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcresult/
+*.xcarchive/
+
+# macOS metadata
+.DS_Store
+._*

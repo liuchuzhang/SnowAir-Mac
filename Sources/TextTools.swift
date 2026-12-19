@@ -1,0 +1,249 @@
+import SwiftUI
+import Translation
+import Vision
+
+enum Recognition {
+    static func read(_ image: CGImage) throws -> String {
+        let text = VNRecognizeTextRequest()
+        text.recognitionLevel = .accurate
+        text.recognitionLanguages = ["zh-Hans", "en-US", "zh-Hant"]
+        text.usesLanguageCorrection = true
+        let codes = VNDetectBarcodesRequest()
+        codes.symbologies = [.qr]
+        try VNImageRequestHandler(cgImage: image, options: [:]).perform([text, codes])
+        var lines = text.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
+        lines += codes.results?.compactMap(\.payloadStringValue) ?? []
+        return lines.joined(separator: "\n")
+    }
+}
+
+extension SnowAir {
+    func recognize(_ image: CGImage) { showText("", image: image) }
+    func showText(_ text: String, translate: Bool = false, image: CGImage? = nil) {
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 560, height: 390),
+            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.title = translate ? "轻雪 · 快捷翻译" : "轻雪 · 文字与二维码识别"
+        window.contentView = NSHostingView(rootView: TextPanel(text: text, image: image, translate: translate))
+        window.center()
+        present(window)
+    }
+}
+
+private struct TextPanel: View {
+    @State var text: String
+    let image: CGImage?
+    let translate: Bool
+    @State private var loading = false
+    @State private var translating = false
+    @State private var message = ""
+    @State private var copied = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let image {
+                Image(decorative: image, scale: 1).resizable().scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 126).background(Color.muted, in: .rect(cornerRadius: 9))
+            }
+            if loading { ProgressView("正在识别…").controlSize(.small) }
+            if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+            TextEditor(text: $text).font(.system(size: 15)).padding(9)
+                .scrollContentBackground(.hidden).background(.background, in: .rect(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(.quaternary))
+                .overlay(alignment: .topLeading) {
+                    if text.isEmpty && !loading {
+                        Text("输入或粘贴文字").foregroundStyle(.tertiary).padding(14).allowsHitTesting(false)
+                    }
+                }
+            HStack {
+                Text("\(text.count) 字符").foregroundStyle(.secondary)
+                Spacer()
+                Button("系统翻译") { translating = true }.disabled(text.isEmpty)
+                    .translationPresentation(isPresented: $translating, text: text) { text = $0 }
+                Button(copied ? "已复制" : "复制全部") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    copied = true
+                }.buttonStyle(.borderedProminent).disabled(text.isEmpty)
+            }
+        }.padding(18).frame(minWidth: 390, minHeight: 320).tint(.pine)
+            .onChange(of: text) { copied = false }
+            .task {
+                if let image {
+                    loading = true
+                    do {
+                        let result = try await Task.detached(priority: .userInitiated) { try Recognition.read(image) }
+                            .value
+                        if text.isEmpty { text = result }
+                        if result.isEmpty { message = "未发现可识别的文字或二维码。" }
+                    } catch { message = error.localizedDescription }
+                    loading = false
+                } else if translate && !text.isEmpty {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    translating = true
+                }
+            }
+    }
+}
+
+enum Clip {
+    case text(String)
+    case image(CGImage)
+    case files([URL])
+    var title: String {
+        switch self {
+        case .text(let text): return text
+        case .image(let image): return "图片 · \(image.width) × \(image.height)"
+        case .files(let urls): return urls.map(\.lastPathComponent).joined(separator: "、")
+        }
+    }
+    var size: Int {
+        switch self {
+        case .image(let image): return image.bytesPerRow * image.height
+        default: return title.utf8.count
+        }
+    }
+    @MainActor func write(to board: NSPasteboard) {
+        board.clearContents()
+        switch self {
+        case .text(let text): board.setString(text, forType: .string)
+        case .image(let image): board.writeObjects([image.native])
+        case .files(let urls): board.writeObjects(urls as [NSURL])
+        }
+    }
+    @MainActor static func read(_ board: NSPasteboard) -> Clip? {
+        let excluded = [
+            "org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "org.nspasteboard.AutoGeneratedType",
+            "com.agilebits.onepassword",
+        ]
+        guard let types = board.types, !types.contains(where: { excluded.contains($0.rawValue) }) else { return nil }
+        if types.contains(.fileURL),
+            let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+            !urls.isEmpty
+        {
+            return .files(urls)
+        }
+        if types.contains(.png) || types.contains(.tiff),
+            let image = NSImage(pasteboard: board)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        {
+            return .image(image)
+        }
+        if let text = board.string(forType: .string), !text.isEmpty && text.utf8.count <= 1_000_000 {
+            return .text(text)
+        }
+        return nil
+    }
+}
+
+struct ClipItem: Identifiable {
+    let id = UUID()
+    let clip: Clip
+    let date = Date()
+}
+
+@MainActor final class ClipStore: ObservableObject {
+    @Published var items = [ClipItem]()
+    private var last = 0
+    private var timer: Timer?
+    @Published var enabled = UserDefaults.standard.bool(forKey: "clipHistory") {
+        didSet {
+            UserDefaults.standard.set(enabled, forKey: "clipHistory")
+            startIfEnabled()
+        }
+    }
+    func startIfEnabled() {
+        timer?.invalidate()
+        guard enabled else {
+            items.removeAll()
+            return
+        }
+        last = NSPasteboard.general.changeCount
+        timer = Timer.scheduledTimer(withTimeInterval: 0.65, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.update() }
+        }
+        timer?.tolerance = 0.15
+    }
+    private func update() {
+        let board = NSPasteboard.general
+        guard enabled, board.changeCount != last else { return }
+        last = board.changeCount
+        guard let clip = Clip.read(board), clip.size <= 64_000_000 else { return }
+        if case .text(let value) = clip {
+            items.removeAll {
+                if case .text(let old) = $0.clip { return value == old }
+                return false
+            }
+        }
+        items.insert(ClipItem(clip: clip), at: 0)
+        var total = 0
+        items = Array(
+            items.prefix(60).prefix {
+                total += $0.clip.size
+                return total <= 96_000_000
+            })
+    }
+    func copy(_ item: ClipItem) {
+        item.clip.write(to: .general)
+        last = NSPasteboard.general.changeCount
+    }
+}
+
+struct ClipList: View {
+    @ObservedObject var store: ClipStore
+    @State private var search = ""
+    @State private var copied: UUID?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Toggle("记录剪贴板", isOn: $store.enabled).toggleStyle(.switch)
+                Spacer()
+                if !store.items.isEmpty { Button("清空记录") { store.items.removeAll() } }
+            }
+            Text("仅在内存中保留最近 60 条文字、图片或文件。关闭记录或退出即清空。普通文本中可能包含敏感信息。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if store.enabled {
+                TextField("搜索文字或文件名", text: $search).textFieldStyle(.roundedBorder)
+            }
+            if !store.items.isEmpty {
+                ScrollView {
+                    LazyVStack(spacing: 7) {
+                        ForEach(
+                            store.items.filter {
+                                search.isEmpty || $0.clip.title.localizedCaseInsensitiveContains(search)
+                            }
+                        ) { item in
+                            HStack(spacing: 12) {
+                                if case .image(let image) = item.clip {
+                                    Button {
+                                        SnowAir.shared.edit(image)
+                                    } label: {
+                                        Image(decorative: image, scale: 1).resizable().scaledToFit().frame(
+                                            width: 60, height: 44)
+                                    }.buttonStyle(.plain)
+                                }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(String(item.clip.title.prefix(400))).lineLimit(2)
+                                    Text(item.date, style: .time).foregroundStyle(.secondary).font(.caption)
+                                }
+                                Spacer()
+                                Button(copied == item.id ? "已复制" : "复制") {
+                                    store.copy(item)
+                                    copied = item.id
+                                }
+                                Button {
+                                    store.items.removeAll { $0.id == item.id }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }.buttonStyle(.plain)
+                            }.padding(12).background(Color.muted, in: .rect(cornerRadius: 9))
+                        }
+                    }
+                }
+            } else {
+                VStack(spacing: 12) {
+                    Image(systemName: "clipboard").font(.system(size: 36)).foregroundStyle(.secondary)
+                    Text(store.enabled ? "等待下一次复制" : "未启用记录").font(.title3.bold())
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+}

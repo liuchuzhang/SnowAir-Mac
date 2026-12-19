@@ -1,0 +1,46 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+# Prefer a newer standalone SDK when xcode-select points at Xcode 15.
+if [[ -z "${DEVELOPER_DIR:-}" && -d /Library/Developer/CommandLineTools/SDKs/MacOSX15.sdk ]]; then
+    export DEVELOPER_DIR=/Library/Developer/CommandLineTools
+fi
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+mkdir -p .build/modules .build/SnowAir.iconset dist
+flags=(-sdk "$sdk" -swift-version 5 -module-cache-path "$PWD/.build/modules")
+host=$(uname -m)
+case "${1:-release}" in
+    test)
+        xcrun swiftc "${flags[@]}" -target "$host-apple-macos15.0" -D TESTING Sources/*.swift Tests/*.swift -o .build/tests
+        .build/tests
+        exit ;;
+    check)
+        xcrun swiftc "${flags[@]}" -target "$host-apple-macos15.0" -typecheck Sources/*.swift
+        exit ;;
+    release) archs=(x86_64 arm64) ;;
+    debug) archs=("$host") ;;
+    *) echo 'Usage: ./build.sh [check|test|debug|release]' >&2; exit 1 ;;
+esac
+bins=()
+for arch in "${archs[@]}"; do
+    echo "Building SnowAir ($arch)"
+    xcrun swiftc "${flags[@]}" -target "$arch-apple-macos15.0" -O -whole-module-optimization Sources/*.swift -o ".build/SnowAir-$arch"
+    bins+=(".build/SnowAir-$arch")
+done
+app=dist/SnowAir.app
+mkdir -p "$app/Contents/"{MacOS,Resources}
+xcrun lipo -create "${bins[@]}" -output "$app/Contents/MacOS/SnowAir"
+cp Resources/Info.plist "$app/Contents/"
+cp Resources/SnowAir.svg LICENSE NOTICE "$app/Contents/Resources/"
+icon="$app/Contents/Resources/SnowAir.icns"
+if [[ ! -s "$icon" || Resources/SnowAir.svg -nt "$icon" || Scripts/Icon.swift -nt "$icon" ]]; then
+    xcrun swiftc "${flags[@]}" -target "$host-apple-macos15.0" Scripts/Icon.swift -o .build/icon
+    .build/icon
+    iconutil -c icns .build/SnowAir.iconset -o "$icon"
+fi
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+if [[ ${#archs[@]} == 2 ]]; then
+    ditto -c -k --keepParent "$app" dist/SnowAir-Mac.zip
+fi
+echo "$PWD/$app"
