@@ -1,0 +1,30 @@
+name: Sync release notes
+
+on:
+  push:
+    branches: [main]
+    paths: [CHANGELOG.md]
+  workflow_dispatch:
+
+concurrency:
+  group: snowair-release-notes
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify release note generation
+        run: python3 -B -m unittest discover -s Tests -p 'test_release_notes.py'
+      - name: Update descriptions of published versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 Scripts/release_notes.py --sync

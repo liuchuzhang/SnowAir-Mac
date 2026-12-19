@@ -70,11 +70,18 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Run the publisher from the default branch. Only read data from the tag.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v8
         with:
           name: SnowAir-Mac-${{ github.ref_name }}
 
-      - name: Attach files to the tagged release
+      - name: Publish release notes and verified files
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -83,10 +90,15 @@ jobs:
           sha256sum --check SnowAir-Mac.zip.sha256
           tag="$GITHUB_REF_NAME"
           assets=(SnowAir-Mac.zip SnowAir-Mac.zip.sha256)
-          if gh release view "$tag" > /dev/null; then
+          notes="$RUNNER_TEMP/release.md"
+          current="$RUNNER_TEMP/current.json"
+          if gh release view "$tag" --json body > "$current"; then
+            python3 Scripts/release_notes.py "$tag" "$current" > "$notes"
             gh release upload "$tag" "${assets[@]}" --clobber
+            gh release edit "$tag" --notes-file "$notes"
           else
-            flags=(--verify-tag --generate-notes --title "SnowAir $tag")
+            python3 Scripts/release_notes.py "$tag" > "$notes"
+            flags=(--verify-tag --notes-file "$notes" --title "SnowAir $tag")
             if [[ "${tag#release-}" == *-* ]]; then
               flags+=(--prerelease)
             fi
