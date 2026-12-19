@@ -54,6 +54,21 @@ open dist/SnowAir.app
 
 启动参数可用 `open dist/SnowAir.app --args --enter=tray`。应用未运行时支持 `tray`、`capture`、`full`、`window`、`long`、`video`、`pin`、`demo`、`ocr`、`translate`、`edit`、`clipboard`。
 
+## 发布版本
+
+确保待发布的提交包含 [发布工作流](.github/workflows/release.yml)，然后推送版本标签。例如发布 `v0.1.0` 时运行以下命令。
+
+```sh
+git tag -a v0.1.0 -m "SnowAir 0.1.0"
+git push origin v0.1.0
+```
+
+也可直接在 GitHub 上发布 Release。标签支持 `v1.2.3`、`1.2.3`、`release-1.2.3` 及带预发布后缀的版本（如 `v1.2.3-rc.1`）。普通分支推送不会触发发布。
+
+GitHub Actions 会运行测试、写入版本号、构建通用应用，并解压校验双架构及临时签名。通过后，`SnowAir-Mac.zip` 和 `SnowAir-Mac.zip.sha256` 会保存在 Actions 构建产物中，并上传到相应的 Release。没有对应 Release 时自动创建，带预发布后缀的标签会标记为预发布。已有 Release 的说明和发布状态保持不变，重跑会替换同名附件。
+
+下载两个文件到同一目录，运行 `shasum -a 256 -c SnowAir-Mac.zip.sha256` 即可验证压缩包。
+
 ## 署名
 
 沿用 CM-idea/SnowAir 的图标和功能命名。原版参考提交为 `e90bfe7`，macOS 代码独立实现。许可证及原项目声明见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

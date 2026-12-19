@@ -1,0 +1,94 @@
+name: Release SnowAir for macOS
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+      - 'release-[0-9]*.[0-9]*.[0-9]*'
+  release:
+    types: [published]
+
+# Publishing a release from the GitHub UI can also push its new tag.
+concurrency:
+  group: snowair-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.deleted != true
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#release-}"
+          version="${version#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "::error::Expected a version tag such as v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          echo "SNOWAIR_VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Run tests
+        run: ./build.sh test
+
+      - name: Build and verify universal app
+        shell: bash
+        run: |
+          ./build.sh release
+          ditto -x -k dist/SnowAir-Mac.zip "$RUNNER_TEMP/verify"
+          app="$RUNNER_TEMP/verify/SnowAir.app"
+          xcrun lipo "$app/Contents/MacOS/SnowAir" -verify_arch arm64 x86_64
+          codesign --verify --strict --all-architectures "$app"
+          [[ "$(plutil -extract SnowAirDisplayVersion raw "$app/Contents/Info.plist")" == "$SNOWAIR_VERSION" ]]
+          cd dist
+          shasum -a 256 SnowAir-Mac.zip > SnowAir-Mac.zip.sha256
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SnowAir-Mac-${{ github.ref_name }}
+          path: |
+            dist/SnowAir-Mac.zip
+            dist/SnowAir-Mac.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: SnowAir-Mac-${{ github.ref_name }}
+
+      - name: Attach files to the tagged release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SnowAir-Mac.zip.sha256
+          tag="$GITHUB_REF_NAME"
+          assets=(SnowAir-Mac.zip SnowAir-Mac.zip.sha256)
+          if gh release view "$tag" > /dev/null; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            flags=(--verify-tag --generate-notes --title "SnowAir $tag")
+            if [[ "${tag#release-}" == *-* ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$tag" "${flags[@]}" "${assets[@]}"
+          fi

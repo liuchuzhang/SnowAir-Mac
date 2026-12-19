@@ -31,6 +31,12 @@ app=dist/SnowAir.app
 mkdir -p "$app/Contents/"{MacOS,Resources}
 xcrun lipo -create "${bins[@]}" -output "$app/Contents/MacOS/SnowAir"
 cp Resources/Info.plist "$app/Contents/"
+if [[ -n "${SNOWAIR_VERSION:-}" ]]; then
+    plist="$app/Contents/Info.plist"
+    plutil -replace CFBundleShortVersionString -string "${SNOWAIR_VERSION%%-*}" "$plist"
+    plutil -insert SnowAirDisplayVersion -string "$SNOWAIR_VERSION" "$plist"
+    plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$plist"
+fi
 cp Resources/SnowAir.svg LICENSE NOTICE "$app/Contents/Resources/"
 icon="$app/Contents/Resources/SnowAir.icns"
 if [[ ! -s "$icon" || Resources/SnowAir.svg -nt "$icon" || Scripts/Icon.swift -nt "$icon" ]]; then

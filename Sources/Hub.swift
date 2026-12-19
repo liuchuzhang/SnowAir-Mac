@@ -9,6 +9,9 @@ struct Hub: View {
     @ObservedObject var app: SnowAir
     @Environment(\.colorScheme) var scheme
     private var dark: Bool { scheme == .dark }
+    private static let version = Bundle.main.object(forInfoDictionaryKey: "SnowAirDisplayVersion") as? String
+        ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        ?? "dev"
 
     var body: some View {
         HStack(spacing: 0) {
@@ -49,7 +52,7 @@ struct Hub: View {
                 }.buttonStyle(.plain).font(.system(size: 12)).padding(.leading, 10)
                 Divider().padding(.vertical, 10)
                 HStack {
-                    Text("v0.1.0").font(.caption.monospacedDigit())
+                    Text("v\(Self.version)").font(.caption.monospacedDigit()).lineLimit(1)
                     Spacer()
                     Button {
                         NSApp.terminate(nil)
@@ -192,7 +195,7 @@ struct Hub: View {
                 Text("⌃ 表示 Control，⌥ 表示 Option。录屏和长截图可再次按对应快捷键结束。")
             }
             Section("关于") {
-                Text("SnowAir 轻雪 · macOS 0.1.0\n基于 CM-idea 的 SnowAir Lite 独立移植 · Apache 2.0")
+                Text("SnowAir 轻雪 · macOS \(Self.version)\n基于 CM-idea 的 SnowAir Lite 独立移植 · Apache 2.0")
                 Link("原项目", destination: URL(string: "https://github.com/CM-idea/SnowAir")!)
             }
         }.formStyle(.grouped).scrollContentBackground(.hidden)
